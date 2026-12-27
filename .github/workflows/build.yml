@@ -57,8 +57,11 @@ jobs:
           export MALHA_LOG=info,gpui=debug,gpui_linux=debug,gpui_wgpu=debug RUST_LOG=info MALHA_NO_TUN=1 MALHA_DIR="$RUNNER_TEMP/perfil"
           xvfb-run -a -s "-screen 0 800x600x24" dbus-launch --exit-with-session bash -c '
             ./target/release/malha > malha.log 2>&1 & pid=$!
-            sleep 25; import -window root tela-linux.png
-            xwininfo -root -tree; n=$(identify -format %k tela-linux.png); echo "cores: $n"
+            sleep 25; xwininfo -root -tree
+            # A janela tem 32 bits por pixel; a captura da raiz (24) nao a enxerga.
+            w=$(xwininfo -root -tree | grep "Malha VPN" | grep -o "0x[0-9a-f]*" | head -1)
+            import -window "$w" tela-linux.png; mogrify -alpha off tela-linux.png
+            n=$(identify -format %k tela-linux.png); echo "cores: $n"
             kill -0 $pid; r=$?; cat malha.log; kill $pid
             [ $r = 0 ] && [ "$n" -gt 50 ] || { echo "a janela nao apareceu"; exit 1; }'
       - name: Elevação no Linux
