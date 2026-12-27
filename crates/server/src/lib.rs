@@ -1,5 +1,6 @@
 //! Servidor da Malha: coordena redes, valida convites e retransmite tráfego cifrado.
 
+pub mod cli;
 pub mod service;
 pub mod state;
 mod web;
@@ -280,7 +281,9 @@ impl Shared {
         let mut addrs = set.addrs.clone();
         if addrs.is_empty() {
             // Sem endereço configurado, vale o que o sistema mostra: serve na mesma casa.
-            addrs = self.ep.addr().ip_addrs().map(|a| a.to_string()).take(4).collect();
+            let mut all: Vec<_> = self.ep.addr().ip_addrs().copied().filter(|a| !virtual_ip(a.ip())).collect();
+            all.sort_by_key(|a| a.is_ipv6());
+            addrs = all.iter().take(4).map(|a| a.to_string()).collect();
         }
         let host = |a: &String| a.rsplit_once(':').map(|x| x.0.to_string());
         let relay = set.relay.clone().or_else(|| {
@@ -441,8 +444,20 @@ impl Shared {
             direct: links.iter().map(|l| l.direct).sum::<u32>().div_ceil(2),
             relayed: links.iter().map(|l| l.relayed).sum::<u32>().div_ceil(2),
             rtt_ms: (links.iter().map(|l| l.rtt_ms as f32).sum::<f32>() / n) as u32,
-            loss: links.iter().map(|l| l.loss).sum::<f32>() / n,
+            // A soma de nada, em f32, é -0.
+            loss: links.iter().map(|l| l.loss).sum::<f32>().max(0.) / n,
         }
+    }
+}
+
+/// Adaptadores de VPN (Malha, Tailscale e Radmin): quem está de fora não chega por eles.
+fn virtual_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let o = ip.octets();
+            o[0] == 26 || (o[0] == 100 && (64..128).contains(&o[1])) || ip.is_link_local()
+        }
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
     }
 }
 
@@ -768,4 +783,19 @@ pub fn add_admin(dir: &Path, id: &str, name: &str) -> Result<()> {
         u.name = name.into();
     }
     data.save(&s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invites_skip_vpn_adapters() {
+        for ip in ["26.1.2.3", "100.64.0.1", "100.127.9.9", "169.254.1.1", "fe80::1"] {
+            assert!(virtual_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["192.168.1.10", "100.63.0.1", "100.128.0.1", "203.0.113.5", "2804:d59::1"] {
+            assert!(!virtual_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
 }

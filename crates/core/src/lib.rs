@@ -15,7 +15,7 @@ pub mod radmin;
 pub mod shield;
 pub mod tun;
 
-pub use iroh::SecretKey;
+pub use iroh::{EndpointId, SecretKey};
 
 /// Chave do dispositivo a partir do texto guardado na configuração.
 pub fn secret_key(hex: &str) -> anyhow::Result<SecretKey> {

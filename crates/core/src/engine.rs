@@ -159,6 +159,13 @@ pub async fn bind(key: SecretKey) -> Result<Endpoint> {
         .transport_config(transport()).bind().await?)
 }
 
+/// Endpoint que só usa o que os servidores próprios oferecem.
+pub async fn bind_independent(key: SecretKey) -> Result<Endpoint> {
+    Ok(Endpoint::builder(presets::Minimal).secret_key(key).alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::empty()))
+        .transport_config(transport()).bind().await?)
+}
+
 /// Endpoint sem relay nem DNS, só para testes locais.
 pub async fn bind_local(key: SecretKey) -> Result<Endpoint> {
     Ok(Endpoint::builder(presets::Minimal).secret_key(key).alpns(vec![ALPN.to_vec()])
@@ -333,7 +340,12 @@ impl Engine {
                 .filter_map(|n| Some((n.tag.clone(), n.policy.as_ref()?.1.clone())))
                 .collect(),
             radmin: None,
+            servers: vec![],
         }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.s.endpoint
     }
 
     pub async fn stop(self) {

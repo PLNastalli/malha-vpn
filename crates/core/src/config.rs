@@ -5,7 +5,7 @@ use std::{fs, io::Write, path::PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{look::Look, policy::Signed};
+use crate::{hub::ServerCfg, look::Look, policy::Signed};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Member {
@@ -26,6 +26,13 @@ pub struct Network {
     pub policy: Option<Signed>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedServer {
+    pub name: String,
+    pub enabled: bool,
+    pub cfg: ServerCfg,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -43,6 +50,12 @@ pub struct Config {
     pub shield: bool,
     /// Usa a interface descrita em `interface.rhai`.
     pub script: bool,
+    /// Servidores próprios em uso e guardados.
+    pub servers: Vec<SavedServer>,
+    /// Só usa os servidores acima: sem relays, DNS nem DHT públicos.
+    pub independent: bool,
+    /// Hospeda um servidor neste computador enquanto a Malha estiver aberta.
+    pub host: bool,
     pub notifications: bool,
     /// Modo Radmin: desligado até a primeira rede desse tipo.
     pub radmin: bool,
@@ -75,6 +88,9 @@ impl Default for Config {
             firewall: false,
             shield: false,
             script: false,
+            servers: vec![],
+            independent: false,
+            host: false,
             notifications: true,
             radmin: false,
             radmin_relay: false,

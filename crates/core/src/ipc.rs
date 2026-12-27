@@ -5,7 +5,10 @@ use std::{collections::HashMap, net::Ipv4Addr};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::policy::Signed;
+use crate::{
+    hub::{Reply, Request, ServerCfg, ServerView},
+    policy::Signed,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -42,6 +45,14 @@ pub enum ToEngine {
     /// `relay` proíbe canais P2P diretos entre os membros.
     Radmin { enabled: bool, relay: bool, identity: Option<String> },
     RadminNet { id: u64, request: RadminRequest },
+    /// Servidores próprios em uso.
+    Servers(Vec<ServerCfg>),
+    /// Pedido a um servidor em uso.
+    Hub { id: u64, server: String, request: Request },
+    /// Pedido avulso a um servidor que ainda não está em uso (convites).
+    HubOnce { id: u64, server: ServerCfg, request: Request },
+    /// Não usa relays, DNS nem DHT públicos; só o que os servidores oferecem.
+    Independent(bool),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -130,10 +141,13 @@ pub struct State {
     /// Regras em vigor, por identificador de rede.
     pub policies: Vec<(String, Signed)>,
     pub radmin: Option<RadminState>,
+    #[serde(default)]
+    pub servers: Vec<ServerView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToUi {
+    HubReply { id: u64, reply: Reply },
     State(State),
     Chat { target: ChatTarget, from: String, name: String, text: String },
     /// Identidade recém-registrada, para a interface guardar.
@@ -141,7 +155,7 @@ pub enum ToUi {
     RadminResult { id: u64, message: String, error: bool },
 }
 
-pub const MAX_FRAME: usize = 1 << 20;
+pub const MAX_FRAME: usize = 32 << 20;
 
 pub async fn send<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), m: &T) -> Result<()> {
     let b = serde_json::to_vec(m)?;

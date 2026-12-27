@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{AppContext as _, Context, SystemNotification};
 use malha_core::{
+    hub::Reply,
     config::{Config, Member, Network},
     ipc::{
         ChatTarget, NetCfg, PeerView, RadminNet, RadminRequest, State, ToEngine, ToUi,
@@ -17,6 +18,7 @@ use crate::{
     bridge::{self, Event},
     live::Live,
     script::Script,
+    servers::Host,
 };
 
 pub struct Message {
@@ -36,16 +38,22 @@ pub struct Model {
     pub unread: HashSet<ChatTarget>,
     /// Conversa visível na janela de chat ativa.
     pub viewing: Option<ChatTarget>,
+    pub host: Host,
+    pub(crate) hub_requests: HashMap<u64, oneshot::Sender<Result<Reply, String>>>,
     pub script: Script,
     pub script_error: Option<String>,
     pub live: Live,
-    engine: Option<mpsc::UnboundedSender<ToEngine>>,
-    next_request: u64,
+    pub(crate) engine: Option<mpsc::UnboundedSender<ToEngine>>,
+    pub(crate) next_request: u64,
     requests: HashMap<u64, oneshot::Sender<Result<(), String>>>,
 }
 
 pub fn tag_of(n: &Network) -> String {
-    NetSecret::from_hex(&n.secret).map(|s| s.tag()).unwrap_or_default()
+    tag_of_secret(&n.secret)
+}
+
+pub fn tag_of_secret(secret: &str) -> String {
+    NetSecret::from_hex(secret).map(|s| s.tag()).unwrap_or_default()
 }
 
 impl Model {
@@ -58,6 +66,8 @@ impl Model {
             chats: HashMap::new(),
             unread: HashSet::new(),
             viewing: None,
+            host: Host::default(),
+            hub_requests: HashMap::new(),
             script: Script::default(),
             script_error: None,
             live: Live::default(),
@@ -70,6 +80,9 @@ impl Model {
             m.script.reload();
         }
         Self::start_live(cx);
+        if m.config.host {
+            m.start_host();
+        }
         if m.config.power {
             m.start_engine(cx);
         }
@@ -86,7 +99,7 @@ impl Model {
         }
     }
 
-    fn send(&self, m: ToEngine) {
+    pub(crate) fn send(&self, m: ToEngine) {
         if let Some(e) = &self.engine {
             let _ = e.send(m);
         }
@@ -118,6 +131,7 @@ impl Model {
                 self.send(ToEngine::Name(self.config.name.clone()));
                 self.push_networks();
                 self.push_radmin();
+                self.push_servers();
                 self.send(ToEngine::Shield(self.config.shield));
                 self.send(ToEngine::Firewall(self.config.firewall));
                 self.send(ToEngine::Power(self.config.power));
@@ -130,6 +144,8 @@ impl Model {
                 self.state.peers.clear();
                 self.state.radmin = None;
                 self.requests.clear();
+                self.hub_requests.clear();
+                self.state.servers.clear();
                 self.config.power = false;
                 self.error = (!why.is_empty()).then_some(why);
             }
@@ -142,6 +158,14 @@ impl Model {
                 self.apply_policies();
                 self.remember_members();
                 self.emit_changes(&before, cx);
+            }
+            Event::Msg(ToUi::HubReply { id, reply }) => {
+                if let Some(tx) = self.hub_requests.remove(&id) {
+                    let _ = tx.send(match reply {
+                        Reply::Error(e) => Err(e),
+                        r => Ok(r),
+                    });
+                }
             }
             Event::Msg(ToUi::RadminIdentity(identity)) => {
                 self.config.radmin_identity = Some(identity);
@@ -459,10 +483,14 @@ impl Model {
 
     pub fn chat_title(&self, target: &ChatTarget) -> String {
         match target {
-            ChatTarget::Network(t) => self.network(t).map(|n| n.name.clone()),
+            ChatTarget::Network(t) => self.network(t).map(|n| n.name.clone())
+                .or_else(|| self.hub_networks().find(|n| tag_of_secret(&n.1.secret) == *t).map(|n| n.1.name.clone())),
             ChatTarget::Peer(id) => self.peer(id).map(|p| p.name.clone()).or_else(|| {
                 let all = self.config.networks.iter().flat_map(|n| &n.members);
-                all.into_iter().find(|m| m.id == *id).map(|m| m.name.clone())
+                all.into_iter().find(|m| m.id == *id).map(|m| m.name.clone()).or_else(|| {
+                    let mut all = self.hub_networks().flat_map(|n| &n.1.members);
+                    all.find(|m| m.id == *id).map(|m| m.name.clone())
+                })
             }),
         }
         .unwrap_or_else(|| "?".into())

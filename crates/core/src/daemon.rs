@@ -1,15 +1,16 @@
 //! Processo com privilégio de administrador. Vive enquanto a interface que o
 //! criou estiver aberta e não lê nem grava nada do usuário além do token.
 
-use std::{path::Path, time::Duration};
+use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use iroh::SecretKey;
+use iroh::{SecretKey, address_lookup::memory::MemoryLookup};
 use tokio::{net::TcpStream, sync::mpsc, time::timeout};
 
 use crate::{
     engine::{self, Engine},
-    ipc::{self, NetCfg, State, ToEngine, ToUi},
+    hub::{self, Hub, LinkReport, Reply, ServerCfg},
+    ipc::{self, Link, NetCfg, State, ToEngine, ToUi},
     net::{self, ip_for},
     radmin::Radmin,
     tun::{self, PacketIo},
@@ -86,6 +87,15 @@ struct Daemon {
     radmin_identity: Option<String>,
     radmin: Option<Radmin>,
     engine: Option<Engine>,
+    servers: Vec<ServerCfg>,
+    hubs: Vec<Hub>,
+    independent: bool,
+    dev: Option<Arc<tun_rs::AsyncDevice>>,
+    lookup: MemoryLookup,
+    /// IPs extras no adaptador e redes de servidor já entregues ao motor.
+    extra: Vec<(Ipv4Addr, u8)>,
+    applied: Vec<NetCfg>,
+    hub_error: Option<String>,
     error: Option<String>,
     ui: mpsc::Sender<ToUi>,
 }
@@ -113,6 +123,8 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
     let mut d = Daemon {
         key, tun, ui, power: false, name: String::new(), nets: vec![],
         firewall: false, radmin_firewall: false, radmin_on: false, radmin_relay: false, radmin_identity: None, radmin: None, engine: None, error: None,
+        servers: vec![], hubs: vec![], independent: false, dev: None, lookup: MemoryLookup::new(),
+        extra: vec![], applied: vec![], hub_error: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last = None;
@@ -135,6 +147,7 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
                 if d.firewall && !d.radmin_firewall && ready {
                     d.apply_firewall(true).await;
                 }
+                d.sync_hubs();
             }
         }
         let st = d.state();
@@ -159,14 +172,11 @@ impl Daemon {
                 if let Some(e) = &self.engine {
                     e.set_name(&self.name);
                 }
+                self.hubs.iter().for_each(|h| h.set_name(&self.name));
             }
             ToEngine::Networks(n) => {
                 self.nets = n;
-                if let Some(e) = &self.engine
-                    && let Err(e) = e.set_networks(&self.nets)
-                {
-                    self.error = Some(format!("{e:#}"));
-                }
+                self.push_networks();
             }
             ToEngine::Firewall(on) => {
                 self.firewall = on;
@@ -191,12 +201,128 @@ impl Daemon {
                     let _ = self.ui.try_send(ToUi::RadminResult { id, message, error: true });
                 }
             },
+            ToEngine::Servers(list) => {
+                self.servers = list;
+                self.start_hubs();
+            }
+            ToEngine::Independent(on) if on != self.independent => {
+                self.independent = on;
+                // As portas e os relays só mudam abrindo a sessão de novo.
+                if self.power {
+                    self.set_power(false).await;
+                    self.set_power(true).await;
+                }
+            }
+            ToEngine::Independent(_) => {}
+            ToEngine::Hub { id, server, request } => {
+                let call = self.hubs.iter().find(|h| h.cfg().id == server).map(|h| h.call(request));
+                let ui = self.ui.clone();
+                tokio::spawn(async move {
+                    let r = match call {
+                        Some(c) => c.await,
+                        None => Err(anyhow::anyhow!("ligue a VPN para usar este servidor")),
+                    };
+                    let reply = r.unwrap_or_else(|e| Reply::Error(format!("{e:#}")));
+                    let _ = ui.send(ToUi::HubReply { id, reply }).await;
+                });
+            }
+            ToEngine::HubOnce { id, server, request } => {
+                let ep = self.engine.as_ref().map(|e| e.endpoint().clone());
+                let (ui, key, independent) = (self.ui.clone(), self.key.clone(), self.independent);
+                tokio::spawn(async move {
+                    let work = async {
+                        // Com a VPN desligada, só este pedido usa a rede.
+                        let (ep, temp) = match ep {
+                            Some(ep) => (ep, false),
+                            None => (bind(key, independent).await?, true),
+                        };
+                        let r = hub::once(&ep, &server, &request).await;
+                        if temp {
+                            let _ = timeout(Duration::from_secs(3), ep.close()).await;
+                        }
+                        r
+                    };
+                    let reply = work.await.unwrap_or_else(|e| Reply::Error(format!("{e:#}")));
+                    let _ = ui.send(ToUi::HubReply { id, reply }).await;
+                });
+            }
             ToEngine::Chat { target, text } => {
                 if let Some(e) = &self.engine {
                     e.chat(&target, &text);
                 }
             }
         }
+    }
+
+    /// Redes P2P e de servidores, num motor só.
+    fn push_networks(&mut self) {
+        let Some(e) = &self.engine else { return };
+        let all: Vec<_> = self.nets.iter().chain(&self.applied).cloned().collect();
+        if let Err(e) = e.set_networks(&all) {
+            self.error = Some(format!("{e:#}"));
+        }
+    }
+
+    fn start_hubs(&mut self) {
+        let Some(e) = &self.engine else {
+            self.hubs.clear();
+            return;
+        };
+        self.hubs.retain(|h| self.servers.contains(h.cfg()));
+        for s in &self.servers {
+            if !self.hubs.iter().any(|h| h.cfg() == s) {
+                let h = Hub::start(e.endpoint().clone(), s.clone(), self.lookup.clone(), &self.name);
+                self.hubs.push(h);
+            }
+        }
+    }
+
+    /// Leva ao motor e ao adaptador o que os servidores disseram.
+    fn sync_hubs(&mut self) {
+        let Some(e) = &self.engine else { return };
+        let mut nets: Vec<NetCfg> = vec![];
+        self.hub_error = None;
+        for n in self.hubs.iter().flat_map(Hub::networks) {
+            let Some(b) = &n.book else { continue };
+            let mine = net::range(b.ip, b.prefix);
+            let clash = nets.iter().filter_map(|x| x.book.as_ref()).any(|x| {
+                let r = net::range(x.ip, x.prefix);
+                r.0 <= mine.1 && mine.0 <= r.1
+            });
+            if clash {
+                self.hub_error = Some(format!(
+                    "duas redes usam a mesma faixa de IP ({}/{}): uma delas ficou de fora", b.ip, b.prefix));
+            } else if !nets.iter().any(|x| x.secret == n.secret) {
+                nets.push(n);
+            }
+        }
+        let peers = e.state().peers;
+        for h in &self.hubs {
+            let tags: Vec<String> = h.networks().iter()
+                .filter_map(|n| Some(net::NetSecret::from_hex(&n.secret).ok()?.tag())).collect();
+            let mine: Vec<_> =
+                peers.iter().filter(|p| p.networks.iter().any(|t| tags.contains(t))).collect();
+            let n = mine.len().max(1) as f32;
+            let direct = mine.iter().filter(|p| p.link == Link::Direct).count() as u32;
+            h.set_links(LinkReport {
+                direct,
+                relayed: mine.len() as u32 - direct,
+                rtt_ms: (mine.iter().map(|p| p.rtt_ms as f32).sum::<f32>() / n) as u32,
+                loss: mine.iter().map(|p| p.loss).sum::<f32>().max(0.) / n,
+            });
+        }
+        if nets == self.applied {
+            return;
+        }
+        let want: Vec<_> =
+            nets.iter().filter_map(|n| n.book.as_ref()).map(|b| (b.ip, b.prefix)).collect();
+        if let Some(dev) = &self.dev
+            && let Err(e) = tun::sync_addresses(dev, &mut self.extra, &want)
+        {
+            self.hub_error = Some(format!("{e:#}"));
+        }
+        self.applied = nets;
+        self.push_networks();
     }
 
     async fn apply_firewall(&mut self, on: bool) {
@@ -241,6 +367,10 @@ impl Daemon {
         }
         self.error = None;
         if let Some(e) = self.engine.take() {
+            self.hubs.clear();
+            self.applied.clear();
+            self.extra.clear();
+            self.dev = None;
             e.stop().await;
             if self.firewall {
                 self.apply_firewall(false).await;
@@ -248,7 +378,10 @@ impl Daemon {
         }
         if on {
             match self.start().await {
-                Ok(e) => self.engine = Some(e),
+                Ok(e) => {
+                    self.engine = Some(e);
+                    self.start_hubs();
+                }
                 Err(e) => {
                     tracing::error!("{e:#}");
                     self.error = Some(format!("{e:#}"));
@@ -262,15 +395,21 @@ impl Daemon {
         self.sync_radmin(self.power).await;
     }
 
-    async fn start(&self) -> Result<Engine> {
+    async fn start(&mut self) -> Result<Engine> {
         let io = if self.tun {
             tun::open(ip_for(self.key.public().as_bytes()), &tun::P2P)?
         } else {
             idle_io()
         };
-        let endpoint = engine::bind(self.key.clone()).await?;
-        let dht = mainline::Dht::client().context("DHT")?.as_async();
-        Engine::start(endpoint, io, Some(dht), &self.name, &self.nets, self.ui.clone())
+        let endpoint = bind(self.key.clone(), self.independent).await?;
+        endpoint.address_lookup()?.add(self.lookup.clone());
+        self.dev = io.dev.clone();
+        let dht = if self.independent {
+            None
+        } else {
+            Some(mainline::Dht::client().context("DHT")?.as_async())
+        };
+        Engine::start(endpoint, io, dht, &self.name, &self.nets, self.ui.clone())
     }
 
     fn state(&self) -> State {
@@ -283,10 +422,15 @@ impl Daemon {
             },
         };
         s.power = self.power;
-        s.error = self.error.clone();
+        s.error = self.error.clone().or(self.hub_error.clone());
+        s.servers = self.hubs.iter().map(Hub::view).collect();
         s.radmin = self.radmin.as_ref().map(Radmin::state);
         s
     }
+}
+
+async fn bind(key: SecretKey, independent: bool) -> Result<iroh::Endpoint> {
+    if independent { engine::bind_independent(key).await } else { engine::bind(key).await }
 }
 
 /// Adaptador que descarta tudo, para rodar a interface sem privilégio.

@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use chrono::Timelike;
 use gpui::{Context, SystemNotification};
-use malha_core::{ipc::Link, look::Look};
+use malha_core::{hub::Role, ipc::Link, look::Look};
 use rhai::{Array, Dynamic, Map};
 
 use crate::{
-    model::{Model, tag_of},
+    model::{Model, tag_of, tag_of_secret},
     script::Action,
     ui::apply_theme,
 };
@@ -65,6 +65,7 @@ impl Model {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let tick = this.update(cx, |m, cx| {
+                    m.watch_servers(cx);
                     if !m.script_on() {
                         return;
                     }
@@ -173,6 +174,32 @@ impl Model {
                 ("dono", (!owner.is_empty() && owner == self.my_id()).into()),
                 ("membros", members.into()),
                 ("id", tag.into()),
+            ]).into());
+        }
+        let me = self.my_id();
+        for (_, n) in self.hub_networks() {
+            let tag = tag_of_secret(&n.secret);
+            let members: Array = n.members.iter().filter(|x| x.id != me)
+                .map(|x| (x, self.peer(&x.id).filter(|v| v.networks.contains(&tag))))
+                .map(|(x, v)| map([
+                    ("id", x.id.clone().into()),
+                    ("nome", x.name.clone().into()),
+                    ("ip", x.ip.to_string().into()),
+                    ("online", x.online.into()),
+                    ("ping", v.map_or(0, |v| v.rtt_ms as i64).into()),
+                    ("canal", channel(v.map(|v| v.link)).into()),
+                    ("dono", (x.role == Role::Owner).into()),
+                    ("recebido", v.map_or(0, |v| v.rx as i64).into()),
+                    ("enviado", v.map_or(0, |v| v.tx as i64).into()),
+                ]).into())
+                .collect();
+            nets.push(map([
+                ("id", tag.into()),
+                ("nome", n.name.clone().into()),
+                ("tipo", "servidor".into()),
+                ("ativa", true.into()),
+                ("dono", (n.role == Role::Owner).into()),
+                ("membros", members.into()),
             ]).into());
         }
         for n in s.radmin.iter().flat_map(|r| &r.networks) {
