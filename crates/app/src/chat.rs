@@ -11,7 +11,7 @@ use gpui_component::{
 use malha_core::ipc::ChatTarget;
 
 use crate::{
-    model::{Model, tag_of},
+    model::{Model, tag_of, tag_of_secret},
     ui::{bar_shadow, palette, titlebar, window_options},
 };
 
@@ -116,9 +116,10 @@ impl Chat {
 impl Render for Chat {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
-        let p = palette(&m.look());
+        let p = palette(m.look());
         let mut targets: Vec<ChatTarget> =
             m.config.networks.iter().map(|n| ChatTarget::Network(tag_of(n))).collect();
+        targets.extend(m.hub_networks().map(|n| ChatTarget::Network(tag_of_secret(&n.1.secret))));
         targets.extend(m.state.peers.iter().map(|x| ChatTarget::Peer(x.id.clone())));
         // Conversas com quem saiu continuam acessíveis.
         for t in m.chats.keys().chain(&self.target) {

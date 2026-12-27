@@ -15,6 +15,7 @@ use gpui_component::{
 };
 use malha_core::{
     config::Network,
+    hub::{NetworkView, Role},
     ipc::{ChatTarget, Link, RadminNet, RadminRequest},
     look::Look,
     net::{MIN_NEW_PASSWORD, MIN_PASSWORD},
@@ -24,7 +25,8 @@ mod draw;
 
 use crate::{
     chat, code,
-    model::{Model, tag_of},
+    model::{Model, tag_of, tag_of_secret},
+    servers::{self, Page},
     style,
 };
 
@@ -243,6 +245,8 @@ enum Menu {
     Help,
     Net(String),
     Member { network: String, id: String },
+    HubNet { server: String, id: String },
+    HubMember { id: String, ip: String },
     RadminNet(String),
     RadminMember { network: String, id: String },
 }
@@ -536,10 +540,7 @@ impl Main {
                 Dialog::Leave(t) => { m.leave(&t); None }
                 Dialog::Delete(t) => { m.delete_network(&t); None }
                 Dialog::Kick { network, id } => {
-                    m.edit_policy(&network, |p, _| {
-                        p.allowed.retain(|x| *x != id);
-                        p.banned.push(id);
-                    });
+                    m.owner(|c| c.kick(&network, id));
                     None
                 }
                 Dialog::RadminLeave(n) => Some(RadminRequest::Leave(n)),
@@ -587,6 +588,12 @@ impl Main {
                 items.push((s, true, dialog(Dialog::Create)));
                 let s = self.t("Conectar à rede", "Join network", cx);
                 items.push((s, true, dialog(Dialog::Join)));
+                items.push(line());
+                let s = self.t("Usar convite", "Use invite", cx);
+                items.push((s, true, open_servers(Some(Page::Invite(String::new())))));
+                items.push((self.t("Servidores", "Servers", cx), true, open_servers(None)));
+                let s = self.t("Hospedar servidor", "Host a server", cx);
+                items.push((s, true, open_servers(Some(Page::Host))));
             }
             Menu::Help => {
                 items.push((self.t("Sobre", "About", cx), true, dialog(Dialog::About)));
@@ -618,10 +625,8 @@ impl Main {
                     let t = tag.clone();
                     items.push((s, true, Box::new(move |this, _, cx| {
                         this.model.update(cx, |m, cx| {
-                            m.edit_policy(&t, |p, members| {
-                                p.closed = !p.closed;
-                                p.allowed = members.iter().map(|m| m.id.clone()).collect();
-                            });
+                            let closed = m.policy(&t).is_some_and(|p| p.closed);
+                            m.owner(|c| c.set_closed(&t, !closed));
                             cx.notify();
                         })
                     })));
@@ -630,10 +635,7 @@ impl Main {
                         let t = tag.clone();
                         items.push((s, true, Box::new(move |this, _, cx| {
                             this.model.update(cx, |m, cx| {
-                                m.edit_policy(&t, |p, _| {
-                                    let back = std::mem::take(&mut p.banned);
-                                    p.allowed.extend(back);
-                                });
+                                m.owner(|c| c.readmit(&t));
                                 cx.notify();
                             })
                         })));
@@ -674,6 +676,34 @@ impl Main {
                         this.model.update(cx, |m, cx| { m.forget_member(&n, &i); cx.notify() })
                     })));
                 }
+            }
+            Menu::HubNet { server, id } => {
+                let n = self.model.read(cx).hub_network(server, id).cloned();
+                let page = |tab| Page::Net { server: server.clone(), id: id.clone(), tab };
+                let target = ChatTarget::Network(n.as_ref().map(|n| tag_of_secret(&n.secret)).unwrap_or_default());
+                items.push((self.t("Chat da rede", "Network chat", cx), n.is_some(), open_chat(target)));
+                let can = n.as_ref().is_some_and(|n| n.role >= n.invite_role);
+                items.push((self.t("Convidar", "Invite", cx), can, open_servers(Some(page(1)))));
+                items.push(line());
+                let s = self.t("Membros e opções", "Members and options", cx);
+                items.push((s, true, open_servers(Some(page(0)))));
+                let s = self.t("Abrir servidor", "Open server", cx);
+                items.push((s, true, open_servers(Some(Page::Server(server.clone())))));
+            }
+            Menu::HubMember { id, ip } => {
+                let online = self.model.read(cx).peer(id).is_some();
+                let s = self.t("Enviar mensagem", "Send message", cx);
+                items.push((s, online, open_chat(ChatTarget::Peer(id.clone()))));
+                let c = ip.clone();
+                items.push((self.t("Copiar IP", "Copy IP", cx), true, Box::new(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(c.clone()))
+                })));
+                let c = ip.clone();
+                let s = self.t("Pastas compartilhadas", "Shared folders", cx);
+                items.push((s, online, Box::new(move |_, _, cx| open_shares(&c, cx))));
+                items.push(line());
+                let s = self.t("Propriedades e ping", "Properties and ping", cx);
+                items.push((s, true, dialog(Dialog::Member(id.clone()))));
             }
             Menu::RadminNet(id) => {
                 let admin = self.model.read(cx).radmin_network(id).is_some_and(|n| n.admin);
@@ -833,6 +863,10 @@ impl Main {
                     body.push(self.choice(5, label, names, direct, p, cx,
                         |m, v, _| m.set_radmin_relay(!v)));
                 }
+                let label = self.t("Só meus servidores (sem relays públicos)", "Only my servers (no public relays)", cx);
+                let on = self.model.read(cx).config.independent;
+                body.push(self.choice(7, label, onoff, on, p, cx,
+                    |m, v, _| { m.config.independent = v; m.save(); m.push_servers() }));
                 let label = self.t("Escudo: ninguém acessa este PC", "Shield: block access to this PC", cx);
                 let on = self.model.read(cx).config.shield;
                 body.push(self.choice(6, label, onoff, on, p, cx, |m, v, _| m.set_shield(v)));
@@ -876,6 +910,13 @@ impl Main {
                 if let Some(x) = all.find(|x| x.id == *id) {
                     body.push(row(m.t("Nome", "Name"), x.name.clone()).into_any_element());
                     body.push(row("IPv4", x.ip.clone()).into_any_element());
+                }
+                for (server, n) in m.hub_networks() {
+                    if let Some(x) = n.members.iter().find(|x| x.id == *id) {
+                        body.push(row(m.t("Nome", "Name"), x.name.clone()).into_any_element());
+                        let place = format!("{} ({}, {})", x.ip, n.name, m.server_name(server));
+                        body.push(row("IPv4", place).into_any_element());
+                    }
                 }
                 match m.peer(id) {
                     Some(x) => {
@@ -1271,6 +1312,33 @@ impl Main {
         }
     }
 
+    fn hub_view(&self, server: &str, n: &NetworkView, cx: &App) -> NetView {
+        let m = self.model.read(cx);
+        let (tag, me) = (tag_of_secret(&n.secret), m.my_id());
+        let mut rows: Vec<Row> = n.members.iter().filter(|x| x.id != me)
+            .map(|x| Row {
+                link: m.peer(&x.id).filter(|v| v.networks.contains(&tag)).map(|v| (v.link, v.rtt_ms)),
+                unread: m.unread.contains(&ChatTarget::Peer(x.id.clone())),
+                owner: x.role == Role::Owner,
+                name: x.name.clone(),
+                ip: x.ip.to_string(),
+                menu: Menu::HubMember { id: x.id.clone(), ip: x.ip.to_string() },
+                chat: Some(ChatTarget::Peer(x.id.clone())),
+            })
+            .collect();
+        rows.sort_by_key(|x| (x.link.is_none(), x.name.to_lowercase()));
+        let online = m.hub(server).is_some_and(|s| s.online);
+        NetView {
+            name: n.name.clone(),
+            enabled: true,
+            note: Some(if online { m.t("servidor", "server") } else { m.t("servidor fora do ar", "server offline") }),
+            menu: Menu::HubNet { server: server.into(), id: n.id.clone() },
+            chat: Some(ChatTarget::Network(tag)),
+            key: format!("{server}/{}", n.id),
+            rows,
+        }
+    }
+
     fn radmin_view(&self, n: &RadminNet, cx: &App) -> NetView {
         let m = self.model.read(cx);
         let mut rows: Vec<Row> = n.members.iter()
@@ -1454,9 +1522,11 @@ impl Main {
         let labels = [
             m.t("Criar rede", "Create network"),
             m.t("Conectar à rede", "Join network"),
+            m.t("Usar convite", "Use invite"),
         ];
         let radmin = m.state.radmin.clone();
         let mut views: Vec<NetView> = networks.iter().map(|n| self.p2p_view(n, cx)).collect();
+        views.extend(self.model.read(cx).hub_networks().map(|(s, n)| self.hub_view(s, n, cx)));
         views.extend(radmin.iter().flat_map(|r| &r.networks).map(|n| self.radmin_view(n, cx)));
         let list: Vec<_> = views.into_iter().enumerate()
             .map(|(i, n)| self.render_network(i, n, p, cx).into_any_element())
@@ -1478,6 +1548,11 @@ impl Main {
                     ))
                     .child(button("start-join", labels[1], false, p).py(px(7.)).on_click(
                         cx.listener(|this, _, w, cx| this.open_dialog(Dialog::Join, w, cx)),
+                    ))
+                    .child(button("start-invite", labels[2], false, p).py(px(7.)).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            open_servers(Some(Page::Invite(String::new())))(this, w, cx)
+                        }),
                     )),
             )
         });
@@ -1498,6 +1573,10 @@ fn open_chat(t: ChatTarget) -> Box<dyn Fn(&mut Main, &mut Window, &mut Cx)> {
     Box::new(move |this, _, cx| chat::open(this.model.clone(), Some(t.clone()), cx))
 }
 
+fn open_servers(page: Option<Page>) -> Box<dyn Fn(&mut Main, &mut Window, &mut Cx)> {
+    Box::new(move |this, _, cx| servers::open(this.model.clone(), page.clone(), cx))
+}
+
 fn open_shares(ip: &str, cx: &App) {
     if cfg!(windows) {
         let _ = std::process::Command::new("explorer.exe").arg(format!(r"\\{ip}")).spawn();
@@ -1506,7 +1585,7 @@ fn open_shares(ip: &str, cx: &App) {
     }
 }
 
-fn bytes(n: u64) -> String {
+pub fn bytes(n: u64) -> String {
     match n {
         0..1024 => format!("{n} B"),
         1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.),

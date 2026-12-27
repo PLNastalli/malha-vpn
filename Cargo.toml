@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/app", "crates/openrad"]
+members = ["crates/core", "crates/app", "crates/openrad", "crates/script", "crates/server", "crates/mobile"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 
 [profile.dev]

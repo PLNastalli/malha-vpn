@@ -2,7 +2,8 @@
 Type=Application
 Name=Malha VPN
 Comment=VPN ponto a ponto
-Exec=/usr/local/bin/malha
+Exec=/usr/local/bin/malha %u
+MimeType=x-scheme-handler/malhavpn;
 Icon=malha
 Categories=Network;
 Terminal=false

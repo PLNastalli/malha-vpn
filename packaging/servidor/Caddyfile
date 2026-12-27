@@ -1,0 +1,10 @@
+{$DOMINIO} {
+	# Página dos convites
+	handle /join/* {
+		reverse_proxy malha:7880
+	}
+	# O resto é o relay
+	handle {
+		reverse_proxy malha:7879
+	}
+}

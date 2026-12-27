@@ -12,14 +12,21 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use malha_core::{config::Config, look::Look};
+use chrono::Timelike;
+use malha_core::{
+    config::Config,
+    hub::Role,
+    ipc::{Link, State},
+    look::Look,
+    profile::{tag_of, tag_of_secret},
+};
 use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, EvalAltResult, Map, Scope};
 
 pub const HELP: &str = include_str!("../../../docs/CODIGO.md");
 pub const EXAMPLES: [(&str, &str, &str); 3] = [
-    ("Inicial", "Starter", include_str!("../exemplos/inicial.rhai")),
-    ("Painel", "Dashboard", include_str!("../exemplos/painel.rhai")),
-    ("Vivo", "Living theme", include_str!("../exemplos/vivo.rhai")),
+    ("Inicial", "Starter", include_str!("../../app/exemplos/inicial.rhai")),
+    ("Painel", "Dashboard", include_str!("../../app/exemplos/painel.rhai")),
+    ("Vivo", "Living theme", include_str!("../../app/exemplos/vivo.rhai")),
 ];
 
 const BUDGET: Duration = Duration::from_millis(80);
@@ -261,6 +268,121 @@ pub fn number(m: &Map, k: &str) -> Option<f32> {
 
 pub fn flag(m: &Map, k: &str) -> bool {
     m.get(k).and_then(|v| v.as_bool().ok()).unwrap_or(false)
+}
+
+pub fn map<const N: usize>(items: [(&str, Dynamic); N]) -> Map {
+    items.into_iter().map(|(k, v)| (k.into(), v)).collect()
+}
+
+fn channel(l: Option<Link>) -> &'static str {
+    match l {
+        Some(Link::Direct) => "direto",
+        Some(Link::Relay) => "relay",
+        None => "",
+    }
+}
+
+/// O que os scripts enxergam: nada de chaves nem senhas.
+pub fn app_data(config: &Config, s: &State, starting: bool, vars: &Map) -> Map {
+    let me = config.my_id();
+    let peer = |id: &str| s.peers.iter().find(|p| p.id == id);
+    let mut nets = Array::new();
+    for n in &config.networks {
+        let tag = tag_of(n);
+        let owner = config.policy(&tag).map(|p| p.owner).unwrap_or_default();
+        let mut members: Vec<_> = n.members.iter()
+            .map(|x| (x, peer(&x.id).filter(|v| v.networks.contains(&tag))))
+            .collect();
+        members.sort_by_key(|(x, v)| (v.is_none(), x.name.to_lowercase()));
+        let members: Array = members.into_iter()
+            .map(|(x, v)| map([
+                ("id", x.id.clone().into()),
+                ("nome", x.name.clone().into()),
+                ("ip", x.ip.clone().into()),
+                ("online", v.is_some().into()),
+                ("ping", v.map_or(0, |v| v.rtt_ms as i64).into()),
+                ("canal", channel(v.map(|v| v.link)).into()),
+                ("dono", (x.id == owner).into()),
+                ("recebido", v.map_or(0, |v| v.rx as i64).into()),
+                ("enviado", v.map_or(0, |v| v.tx as i64).into()),
+            ]).into())
+            .collect();
+        nets.push(map([
+            ("nome", n.name.clone().into()),
+            ("tipo", "p2p".into()),
+            ("ativa", n.enabled.into()),
+            ("dono", (!owner.is_empty() && owner == me).into()),
+            ("membros", members.into()),
+            ("id", tag.into()),
+        ]).into());
+    }
+    for n in s.servers.iter().flat_map(|h| &h.snapshot.networks) {
+        let tag = tag_of_secret(&n.secret);
+        let members: Array = n.members.iter().filter(|x| x.id != me)
+            .map(|x| (x, peer(&x.id).filter(|v| v.networks.contains(&tag))))
+            .map(|(x, v)| map([
+                ("id", x.id.clone().into()),
+                ("nome", x.name.clone().into()),
+                ("ip", x.ip.to_string().into()),
+                ("online", x.online.into()),
+                ("ping", v.map_or(0, |v| v.rtt_ms as i64).into()),
+                ("canal", channel(v.map(|v| v.link)).into()),
+                ("dono", (x.role == Role::Owner).into()),
+                ("recebido", v.map_or(0, |v| v.rx as i64).into()),
+                ("enviado", v.map_or(0, |v| v.tx as i64).into()),
+            ]).into())
+            .collect();
+        nets.push(map([
+            ("id", tag.into()),
+            ("nome", n.name.clone().into()),
+            ("tipo", "servidor".into()),
+            ("ativa", true.into()),
+            ("dono", (n.role == Role::Owner).into()),
+            ("membros", members.into()),
+        ]).into());
+    }
+    for n in s.radmin.iter().flat_map(|r| &r.networks) {
+        let members: Array = n.members.iter()
+            .map(|x| map([
+                ("id", x.id.clone().into()),
+                ("nome", x.name.clone().into()),
+                ("ip", x.ip.clone().into()),
+                ("online", x.online.into()),
+                ("ping", 0_i64.into()),
+                ("canal", channel(x.link).into()),
+                ("dono", x.admin.into()),
+                ("recebido", 0_i64.into()),
+                ("enviado", 0_i64.into()),
+            ]).into())
+            .collect();
+        nets.push(map([
+            ("id", n.id.clone().into()),
+            ("nome", n.name.clone().into()),
+            ("tipo", "radmin".into()),
+            ("ativa", (!n.pending).into()),
+            ("dono", n.admin.into()),
+            ("membros", members.into()),
+        ]).into());
+    }
+    let now = chrono::Local::now();
+    let clock = map([
+        ("h", (now.hour() as i64).into()),
+        ("m", (now.minute() as i64).into()),
+        ("s", (now.second() as i64).into()),
+    ]);
+    map([
+        ("nome", config.name.clone().into()),
+        ("ip", s.ip.clone().into()),
+        ("radmin_ip", s.radmin.as_ref().map(|r| r.ip.clone()).unwrap_or_default().into()),
+        ("idioma", if config.english { "en" } else { "pt" }.into()),
+        ("ligada", s.power.into()),
+        ("online", (s.power && s.online).into()),
+        ("iniciando", starting.into()),
+        ("escudo", config.shield.into()),
+        ("hora", clock.into()),
+        ("vars", vars.clone().into()),
+        ("redes", nets.into()),
+    ])
 }
 
 #[cfg(test)]

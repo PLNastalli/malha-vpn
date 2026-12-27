@@ -1,0 +1,33 @@
+# Configure o endereço público uma vez, antes de convidar alguém:
+#   docker compose run --rm malha config --nome "Minha VPN" --endereco vpn.exemplo.com
+#   docker compose up -d
+services:
+  malha:
+    build: .
+    image: malha-server
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["dados:/dados"]
+    ports:
+      - "7878:7878/udp"
+      - "7879:7879/tcp"
+      - "7880:7880/tcp"
+
+  # Opcional: HTTPS para o relay e os links de convite.
+  #   DOMINIO=vpn.exemplo.com docker compose --profile https up -d
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    restart: unless-stopped
+    environment: { DOMINIO: "${DOMINIO:-localhost}" }
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./packaging/servidor/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on: [malha]
+
+volumes:
+  dados:
+  caddy:

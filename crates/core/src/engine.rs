@@ -15,7 +15,7 @@ use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{
-        Connection, QuicTransportConfig, RecvStream, SendDatagramError, SendStream, presets,
+        Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendDatagramError, SendStream, presets,
     },
 };
 use mainline::async_dht::AsyncDht;
@@ -27,9 +27,12 @@ use tokio::{
 };
 
 use crate::{
-    discovery, frag, ipc,
+    discovery, frag,
+    gate::{Gate, Pass},
+    ipc,
     ipc::{ChatTarget, Link, PeerView, ToUi},
     net::{self, NetSecret},
+    pace::LowDelay,
     policy::{self, Policy, Signed},
     queue::Queue,
     tun::PacketIo,
@@ -40,6 +43,9 @@ const MAX_CTL: usize = 256 * 1024;
 const MAX_CANDIDATES: usize = 512;
 /// Buscas simultâneas na DHT.
 const MAX_SEARCHES: usize = 8;
+/// Conexões que ainda não provaram nada, por endereço e somando as que vêm por relay.
+const MAX_STRANGERS: usize = 16;
+const MAX_RELAYED_STRANGERS: usize = 128;
 const MAX_TEXT: usize = 4000;
 const MAX_NAME: usize = 64;
 
@@ -103,11 +109,25 @@ struct Net {
     tag: String,
     secret: NetSecret,
     policy: Option<(Policy, Signed)>,
+    book: Option<ipc::Book>,
+}
+
+/// Para quem vai um IP, e com qual IP nosso se fala com ele.
+#[derive(Clone)]
+struct Route {
+    peer: Arc<Peer>,
+    mine: Ipv4Addr,
 }
 
 impl Net {
+    /// O servidor só entrega a rede a quem pode participar dela.
+    fn permits_me(&self, id: &str) -> bool {
+        self.book.is_some() || self.permits(id)
+    }
+
     fn permits(&self, id: &str) -> bool {
         self.policy.as_ref().is_none_or(|p| p.0.permits(id))
+            && self.book.as_ref().is_none_or(|b| b.members.contains_key(id))
     }
 }
 
@@ -126,7 +146,7 @@ struct Shared {
     nets: RwLock<Vec<Net>>,
     peers: RwLock<HashMap<EndpointId, Arc<Peer>>>,
     /// Só membros verificados entram aqui.
-    routes: RwLock<HashMap<Ipv4Addr, Arc<Peer>>>,
+    routes: RwLock<HashMap<Ipv4Addr, Route>>,
     candidates: Mutex<HashMap<EndpointId, Candidate>>,
     to_os: mpsc::Sender<Bytes>,
     ui: mpsc::Sender<ToUi>,
@@ -145,18 +165,42 @@ pub async fn bind(key: SecretKey) -> Result<Endpoint> {
         .transport_config(transport()).bind().await?)
 }
 
+/// Endpoint que só usa o que os servidores próprios oferecem.
+pub async fn bind_independent(key: SecretKey) -> Result<Endpoint> {
+    Ok(Endpoint::builder(presets::Minimal).secret_key(key).alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::empty()))
+        .transport_config(transport()).bind().await?)
+}
+
 /// Endpoint sem relay nem DNS, só para testes locais.
 pub async fn bind_local(key: SecretKey) -> Result<Endpoint> {
     Ok(Endpoint::builder(presets::Minimal).secret_key(key).alpns(vec![ALPN.to_vec()])
         .relay_mode(iroh::RelayMode::Disabled).transport_config(transport()).bind().await?)
 }
 
+/// Endpoint sem UDP nem relays públicos, como numa rede que bloqueia tudo menos TCP.
+/// Só alcança os outros pelo relay de um servidor.
+pub async fn bind_relay_only(key: SecretKey) -> Result<Endpoint> {
+    Ok(Endpoint::builder(presets::Minimal).secret_key(key).alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::empty()))
+        .clear_ip_transports()
+        .transport_config(transport()).bind().await?)
+}
+
+static KEEP_ALIVE: AtomicU64 = AtomicU64::new(5);
+
+/// No celular, menos sinais por minuto poupam o rádio. Vale para conexões novas.
+pub fn set_keep_alive(seconds: u64) {
+    KEEP_ALIVE.store(seconds.clamp(5, 15), Relaxed);
+}
+
 fn transport() -> QuicTransportConfig {
     QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_interval(Duration::from_secs(KEEP_ALIVE.load(Relaxed)))
         .max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("prazo válido")))
         // O padrão (Cubic) toma qualquer perda por rede cheia e quase para no Wi-Fi.
-        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        // O BBR não, mas enche a fila do roteador: `LowDelay` põe um teto nele.
+        .congestion_controller_factory(Arc::new(LowDelay::default()))
         .datagram_receive_buffer_size(Some(4 << 20))
         // Curto de propósito: quem espera, espera na nossa fila, que separa os fluxos.
         .datagram_send_buffer_size(16 << 10)
@@ -229,7 +273,7 @@ impl Engine {
                     }
                     g => had.or(g),
                 };
-                nets.push(Net { tag, secret, policy });
+                nets.push(Net { tag, secret, policy, book: c.book.clone() });
             }
         }
         // Avisa antes de cortar: quem foi expulso também precisa saber.
@@ -288,10 +332,13 @@ impl Engine {
                         Some(x) if x.is_ip() => Link::Direct,
                         _ => Link::Relay,
                     },
-                    rtt_ms: path.map_or(0, |x| x.rtt().as_millis() as u32),
+                    rtt_ms: path.as_ref().map_or(0, |x| x.rtt().as_millis() as u32),
                     rx: p.rx.load(Relaxed),
                     tx: p.tx.load(Relaxed),
-                    conflict: routes.get(&p.ip).is_none_or(|r| r.id != p.id),
+                    conflict: !routes.values().any(|r| r.peer.id == p.id),
+                    loss: path.as_ref().map(|x| x.stats()).map_or(0., |s| {
+                        100. * s.lost_packets as f32 / s.sent_packets.max(1) as f32
+                    }),
                 })
             })
             .collect();
@@ -307,7 +354,12 @@ impl Engine {
                 .filter_map(|n| Some((n.tag.clone(), n.policy.as_ref()?.1.clone())))
                 .collect(),
             radmin: None,
+            servers: vec![],
         }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.s.endpoint
     }
 
     pub async fn stop(self) {
@@ -332,7 +384,7 @@ impl Shared {
 
     fn proofs(&self, session: &[u8; 32], dialer: bool, only: Option<&[String]>) -> Vec<String> {
         self.nets.read().unwrap().iter()
-            .filter(|n| only.is_none_or(|o| o.contains(&n.tag)) && n.permits(&self.me.to_string()))
+            .filter(|n| only.is_none_or(|o| o.contains(&n.tag)) && n.permits_me(&self.me.to_string()))
             .map(|n| n.secret.proof(session, dialer).to_hex().to_string())
             .collect()
     }
@@ -351,7 +403,7 @@ impl Shared {
         self.nets.read().unwrap().iter()
             .filter(|n| {
                 let want = n.secret.proof(session, from_dialer);
-                got.iter().any(|g| *g == want) && n.permits(&me) && n.permits(&peer)
+                got.contains(&want) && n.permits_me(&me) && n.permits(&peer)
             })
             .map(|n| n.tag.clone())
             .collect()
@@ -375,19 +427,42 @@ impl Shared {
     }
 
     fn rebuild_routes(&self) {
+        let nets = self.nets.read().unwrap();
         let peers = self.peers.read().unwrap();
-        let mut routes: HashMap<Ipv4Addr, Arc<Peer>> = HashMap::new();
-        for p in peers.values() {
-            if p.ip == self.ip || p.info.lock().unwrap().shared.is_empty() {
-                continue;
+        let mut routes: HashMap<Ipv4Addr, Route> = HashMap::new();
+        let mut add = |ip: Ipv4Addr, mine: Ipv4Addr, p: &Arc<Peer>| {
+            if ip == mine || ip == self.ip {
+                return;
             }
             // IP repetido: vence o menor id, igual em todos os membros.
-            match routes.get(&p.ip) {
-                Some(o) if o.id.as_bytes() < p.id.as_bytes() => {}
-                _ => { routes.insert(p.ip, p.clone()); }
+            match routes.get(&ip) {
+                Some(o) if o.peer.id.as_bytes() < p.id.as_bytes() => {}
+                _ => { routes.insert(ip, Route { peer: p.clone(), mine }); }
+            }
+        };
+        for p in peers.values() {
+            let (shared, id) = (p.shared(), p.id.to_string());
+            for n in nets.iter().filter(|n| shared.contains(&n.tag)) {
+                match &n.book {
+                    None => add(p.ip, self.ip, p),
+                    Some(b) => if let Some(ip) = b.members.get(&id) { add(*ip, b.ip, p) },
+                }
             }
         }
         *self.routes.write().unwrap() = routes;
+    }
+
+    /// Destino para todos: `Some(IP nosso)` limita à rede daquele IP.
+    fn flood(&self, dst: Ipv4Addr) -> Option<Option<Ipv4Addr>> {
+        if dst == net::BROADCAST {
+            return Some(Some(self.ip));
+        }
+        if net::is_flood(dst) {
+            return Some(None);
+        }
+        let nets = self.nets.read().unwrap();
+        nets.iter().filter_map(|n| n.book.as_ref())
+            .find(|b| net::range(b.ip, b.prefix).1 == u32::from(dst)).map(|b| Some(b.ip))
     }
 
     /// Retira de cada conexão as redes que não valem mais.
@@ -398,7 +473,7 @@ impl Shared {
             for p in self.peers.read().unwrap().values() {
                 let id = p.id.to_string();
                 p.info.lock().unwrap().shared.retain(|t| {
-                    nets.iter().any(|n| n.tag == *t && n.permits(&me) && n.permits(&id))
+                    nets.iter().any(|n| n.tag == *t && n.permits_me(&me) && n.permits(&id))
                 });
             }
         }
@@ -476,6 +551,7 @@ fn session_id(c: &Connection) -> Result<[u8; 32]> {
 }
 
 async fn accept_loop(s: Arc<Shared>) {
+    let gate = Gate::default();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -485,9 +561,17 @@ async fn accept_loop(s: Arc<Shared>) {
                     inc.refuse();
                     continue;
                 }
+                let pass = match inc.remote_addr() {
+                    IncomingAddr::Ip(a) => gate.enter(Some(a.ip()), MAX_STRANGERS),
+                    _ => gate.enter(None, MAX_RELAYED_STRANGERS),
+                };
+                let Some(pass) = pass else {
+                    inc.refuse();
+                    continue;
+                };
                 let s = s.clone();
                 tasks.spawn(async move {
-                    if let Err(e) = answer(&s, inc).await {
+                    if let Err(e) = answer(&s, inc, pass).await {
                         tracing::debug!("conexão recebida: {e:#}");
                     }
                 });
@@ -497,7 +581,7 @@ async fn accept_loop(s: Arc<Shared>) {
     }
 }
 
-async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming) -> Result<()> {
+async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming, pass: Pass) -> Result<()> {
     let hs = async {
         let conn = inc.await?;
         let (tx, mut rx) = conn.accept_bi().await?;
@@ -513,6 +597,7 @@ async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming) -> Result<()> {
         return Ok(());
     }
     ipc::send(&mut tx, &s.hello(&sid, false, Some(&shared))).await?;
+    drop(pass);
     run_peer(s, conn, false, tx, rx, PeerInfo { name: clean_name(&name), shared }).await
 }
 
@@ -668,8 +753,12 @@ async fn inbound(s: &Arc<Shared>, p: &Arc<Peer>) -> Result<()> {
         let Some(packet) = asm.push(d) else { continue };
         let Some((src, dst)) = net::ipv4_addrs(&packet) else { continue };
         // A rota só existe para membro verificado e impede falsificar a origem.
-        let routed = s.routes.read().unwrap().get(&src).is_some_and(|r| Arc::ptr_eq(r, p));
-        if routed && (dst == s.ip || net::is_flood(dst)) {
+        let mine = s.routes.read().unwrap().get(&src)
+            .filter(|r| Arc::ptr_eq(&r.peer, p)).map(|r| r.mine);
+        // Um pacote de uma rede não pode mirar o nosso IP em outra.
+        if let Some(mine) = mine
+            && (dst == mine || s.flood(dst).is_some_and(|f| f.is_none_or(|ip| ip == mine)))
+        {
             p.rx.fetch_add(packet.len() as u64, Relaxed);
             let _ = s.to_os.try_send(packet);
         }
@@ -680,14 +769,19 @@ async fn inbound(s: &Arc<Shared>, p: &Arc<Peer>) -> Result<()> {
 async fn outbound(s: Arc<Shared>, mut from_os: mpsc::Receiver<Bytes>) {
     while let Some(packet) = from_os.recv().await {
         let Some((src, dst)) = net::ipv4_addrs(&packet) else { continue };
-        if src != s.ip {
-            continue;
-        }
+        let flood = s.flood(dst);
         let routes = s.routes.read().unwrap();
-        if net::is_flood(dst) {
-            routes.values().for_each(|p| p.queue.push(packet.clone()));
-        } else if let Some(p) = routes.get(&dst) {
-            p.queue.push(packet.clone());
+        if let Some(only) = flood {
+            for r in routes.values().filter(|r| only.is_none_or(|ip| ip == r.mine)) {
+                // Buscas de partida saem com o IP principal; em cada rede, vão com o IP dela.
+                if src == r.mine {
+                    r.peer.queue.push(packet.clone());
+                } else if src == s.ip {
+                    r.peer.queue.push(net::rewrite_src(&packet, r.mine).into());
+                }
+            }
+        } else if let Some(r) = routes.get(&dst).filter(|r| r.mine == src) {
+            r.peer.queue.push(packet.clone());
         }
     }
 }
@@ -736,8 +830,9 @@ async fn discover_loop(s: Arc<Shared>, dht: AsyncDht) {
     let mut running = JoinSet::new();
     let active = Arc::new(Mutex::new(HashSet::new()));
     loop {
+        // Redes de servidor não usam a DHT: ele já conta quem participa.
         let nets: Vec<(String, NetSecret)> =
-            s.nets.read().unwrap().iter().map(|n| (n.tag.clone(), n.secret.clone())).collect();
+            s.nets.read().unwrap().iter().filter(|n| n.book.is_none()).map(|n| (n.tag.clone(), n.secret.clone())).collect();
         last.retain(|t, _| nets.iter().any(|n| n.0 == *t));
         // Todas ao mesmo tempo: uma rede difícil de achar não atrasa as outras.
         for (tag, secret) in nets {

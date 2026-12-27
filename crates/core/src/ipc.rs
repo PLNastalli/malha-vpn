@@ -1,9 +1,14 @@
 //! Mensagens entre a interface e o motor: JSON com prefixo de tamanho.
 
+use std::{collections::HashMap, net::Ipv4Addr};
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::policy::Signed;
+use crate::{
+    hub::{Reply, Request, ServerCfg, ServerView},
+    policy::Signed,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -11,6 +16,17 @@ pub struct NetCfg {
     pub secret: String,
     pub members: Vec<String>,
     pub policy: Option<Signed>,
+    /// Presente nas redes de um servidor, que decide quem entra e os IPs.
+    #[serde(default)]
+    pub book: Option<Book>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Book {
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+    /// Identidade e IP dos outros membros autorizados.
+    pub members: HashMap<String, Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -29,6 +45,18 @@ pub enum ToEngine {
     /// `relay` proíbe canais P2P diretos entre os membros.
     Radmin { enabled: bool, relay: bool, identity: Option<String> },
     RadminNet { id: u64, request: RadminRequest },
+    /// Celular: descritor do adaptador aberto pelo sistema, que passa a ser nosso.
+    Tun(Option<i32>),
+    /// Celular: trocou de Wi-Fi para dados, ou voltou da suspensão.
+    NetworkChange,
+    /// Servidores próprios em uso.
+    Servers(Vec<ServerCfg>),
+    /// Pedido a um servidor em uso.
+    Hub { id: u64, server: String, request: Request },
+    /// Pedido avulso a um servidor que ainda não está em uso (convites).
+    HubOnce { id: u64, server: ServerCfg, request: Request },
+    /// Não usa relays, DNS nem DHT públicos; só o que os servidores oferecem.
+    Independent(bool),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,6 +126,9 @@ pub struct PeerView {
     pub rtt_ms: u32,
     pub rx: u64,
     pub tx: u64,
+    /// Pacotes perdidos, em porcentagem.
+    #[serde(default)]
+    pub loss: f32,
     /// Outro membro já usa o mesmo IP virtual.
     pub conflict: bool,
 }
@@ -114,10 +145,15 @@ pub struct State {
     /// Regras em vigor, por identificador de rede.
     pub policies: Vec<(String, Signed)>,
     pub radmin: Option<RadminState>,
+    #[serde(default)]
+    pub servers: Vec<ServerView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToUi {
+    /// Celular: o sistema precisa abrir o adaptador com estes IPs e devolvê-lo em `Tun`.
+    OpenTun(Vec<(Ipv4Addr, u8)>),
+    HubReply { id: u64, reply: Reply },
     State(State),
     Chat { target: ChatTarget, from: String, name: String, text: String },
     /// Identidade recém-registrada, para a interface guardar.
@@ -125,7 +161,7 @@ pub enum ToUi {
     RadminResult { id: u64, message: String, error: bool },
 }
 
-pub const MAX_FRAME: usize = 1 << 20;
+pub const MAX_FRAME: usize = 32 << 20;
 
 pub async fn send<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), m: &T) -> Result<()> {
     let b = serde_json::to_vec(m)?;

@@ -4,19 +4,23 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{AppContext as _, Context, SystemNotification};
 use malha_core::{
-    config::{Config, Member, Network},
+    hub::Reply,
+    config::{Config, Network},
     ipc::{
-        ChatTarget, NetCfg, PeerView, RadminNet, RadminRequest, State, ToEngine, ToUi,
+        ChatTarget, PeerView, RadminNet, RadminRequest, State, ToEngine, ToUi,
     },
     net::NetSecret,
     policy::Policy,
+    profile::Gone,
 };
+pub use malha_core::profile::{tag_of, tag_of_secret};
+use malha_script::Script;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     bridge::{self, Event},
     live::Live,
-    script::Script,
+    servers::Host,
 };
 
 pub struct Message {
@@ -36,16 +40,14 @@ pub struct Model {
     pub unread: HashSet<ChatTarget>,
     /// Conversa visível na janela de chat ativa.
     pub viewing: Option<ChatTarget>,
+    pub host: Host,
+    pub(crate) hub_requests: HashMap<u64, oneshot::Sender<Result<Reply, String>>>,
     pub script: Script,
     pub script_error: Option<String>,
     pub live: Live,
-    engine: Option<mpsc::UnboundedSender<ToEngine>>,
-    next_request: u64,
+    pub(crate) engine: Option<mpsc::UnboundedSender<ToEngine>>,
+    pub(crate) next_request: u64,
     requests: HashMap<u64, oneshot::Sender<Result<(), String>>>,
-}
-
-pub fn tag_of(n: &Network) -> String {
-    NetSecret::from_hex(&n.secret).map(|s| s.tag()).unwrap_or_default()
 }
 
 impl Model {
@@ -58,6 +60,8 @@ impl Model {
             chats: HashMap::new(),
             unread: HashSet::new(),
             viewing: None,
+            host: Host::default(),
+            hub_requests: HashMap::new(),
             script: Script::default(),
             script_error: None,
             live: Live::default(),
@@ -70,6 +74,9 @@ impl Model {
             m.script.reload();
         }
         Self::start_live(cx);
+        if m.config.host {
+            m.start_host();
+        }
         if m.config.power {
             m.start_engine(cx);
         }
@@ -86,7 +93,7 @@ impl Model {
         }
     }
 
-    fn send(&self, m: ToEngine) {
+    pub(crate) fn send(&self, m: ToEngine) {
         if let Some(e) = &self.engine {
             let _ = e.send(m);
         }
@@ -118,6 +125,7 @@ impl Model {
                 self.send(ToEngine::Name(self.config.name.clone()));
                 self.push_networks();
                 self.push_radmin();
+                self.push_servers();
                 self.send(ToEngine::Shield(self.config.shield));
                 self.send(ToEngine::Firewall(self.config.firewall));
                 self.send(ToEngine::Power(self.config.power));
@@ -130,6 +138,8 @@ impl Model {
                 self.state.peers.clear();
                 self.state.radmin = None;
                 self.requests.clear();
+                self.hub_requests.clear();
+                self.state.servers.clear();
                 self.config.power = false;
                 self.error = (!why.is_empty()).then_some(why);
             }
@@ -143,6 +153,16 @@ impl Model {
                 self.remember_members();
                 self.emit_changes(&before, cx);
             }
+            Event::Msg(ToUi::HubReply { id, reply }) => {
+                if let Some(tx) = self.hub_requests.remove(&id) {
+                    let _ = tx.send(match reply {
+                        Reply::Error(e) => Err(e),
+                        r => Ok(r),
+                    });
+                }
+            }
+            // Só o celular abre o adaptador por fora.
+            Event::Msg(ToUi::OpenTun(_)) => {}
             Event::Msg(ToUi::RadminIdentity(identity)) => {
                 self.config.radmin_identity = Some(identity);
                 self.save();
@@ -186,38 +206,13 @@ impl Model {
 
     /// Guarda quem já foi visto, para listar os ausentes e reconectar mais rápido.
     fn remember_members(&mut self) {
-        let mut changed = false;
-        for n in &mut self.config.networks {
-            let tag = tag_of(n);
-            let policy = n.policy.as_ref().and_then(|p| p.open(&tag));
-            if let Some(p) = &policy {
-                let before = n.members.len();
-                n.members.retain(|m| !p.banned.contains(&m.id));
-                changed |= n.members.len() != before;
-            }
-            for p in self.state.peers.iter().filter(|p| p.networks.contains(&tag)) {
-                let m = Member { id: p.id.clone(), name: p.name.clone(), ip: p.ip.clone() };
-                match n.members.iter_mut().find(|x| x.id == m.id) {
-                    Some(x) if *x == m => {}
-                    Some(x) => { *x = m; changed = true; }
-                    None => { n.members.push(m); changed = true; }
-                }
-            }
-        }
-        if changed {
+        if self.config.remember_members(&self.state) {
             self.save();
         }
     }
 
-    fn push_networks(&self) {
-        let nets = self.config.networks.iter().filter(|n| n.enabled)
-            .map(|n| NetCfg {
-                secret: n.secret.clone(),
-                members: n.members.iter().map(|m| m.id.clone()).collect(),
-                policy: n.policy.clone(),
-            })
-            .collect();
-        self.send(ToEngine::Networks(nets));
+    pub(crate) fn push_networks(&self) {
+        self.send(ToEngine::Networks(self.config.engine_networks()));
     }
 
     pub fn toggle_power(&mut self, cx: &mut Context<Self>) {
@@ -269,25 +264,10 @@ impl Model {
         let derive = cx.background_spawn(async move { NetSecret::derive(&n, &password) });
         cx.spawn(async move |this, cx| {
             let derived = derive.await.map_err(|e| e.to_string())?;
-            let (secret, tag) = (derived.to_hex(), derived.tag());
             this.update(cx, |m, cx| {
-                if m.config.networks.iter().any(|n| n.secret == secret) {
+                if !m.config.add_network(name, &derived, create).map_err(|e| format!("{e:#}"))? {
                     return Err(m.t("Você já está nesta rede.", "You already joined it.").into());
                 }
-                // Quem cria a rede vira o dono e assina as regras dela.
-                let policy = if create {
-                    let key = m.key().map_err(|e| e.to_string())?;
-                    Some(Policy::new(tag, &key).sign(&key).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                };
-                m.config.networks.push(Network {
-                    name,
-                    secret,
-                    enabled: true,
-                    members: vec![],
-                    policy,
-                });
                 m.save();
                 m.push_networks();
                 cx.notify();
@@ -297,69 +277,44 @@ impl Model {
         })
     }
 
-    fn key(&self) -> anyhow::Result<malha_core::SecretKey> {
-        malha_core::secret_key(&self.config.key)
-    }
 
     pub fn my_id(&self) -> String {
-        self.key().map(|k| k.public().to_string()).unwrap_or_default()
+        self.config.my_id()
     }
 
     pub fn policy(&self, tag: &str) -> Option<Policy> {
-        self.network(tag)?.policy.as_ref()?.open(tag)
+        self.config.policy(tag)
     }
 
     pub fn owns(&self, tag: &str) -> bool {
-        self.policy(tag).is_some_and(|p| p.owner == self.my_id())
+        self.config.owns(tag)
     }
 
     /// Altera as regras de uma rede nossa e avisa os membros.
-    pub fn edit_policy(&mut self, tag: &str, edit: impl FnOnce(&mut Policy, &[Member])) {
-        let Some(mut p) = self.policy(tag).filter(|_| self.owns(tag)) else { return };
-        let members = self.network(tag).map(|n| n.members.clone()).unwrap_or_default();
-        edit(&mut p, &members);
-        p.seq += 1;
-        match self.key().and_then(|k| p.sign(&k)) {
-            Ok(signed) => {
-                for n in self.config.networks.iter_mut().filter(|n| tag_of(n) == tag) {
-                    n.members.retain(|m| !p.banned.contains(&m.id));
-                    n.policy = Some(signed.clone());
-                }
+    pub fn owner(&mut self, edit: impl FnOnce(&mut Config) -> anyhow::Result<bool>) {
+        match edit(&mut self.config) {
+            Ok(true) => {
                 self.save();
                 self.push_networks();
             }
+            Ok(false) => {}
             Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
 
     pub fn delete_network(&mut self, tag: &str) {
         // Primeiro anuncia a exclusão; `leave` então retira a rede daqui.
-        self.edit_policy(tag, |p, _| p.deleted = true);
+        self.owner(|c| c.edit_policy(tag, |p, _| p.deleted = true));
         self.leave(tag);
     }
 
     /// Guarda as regras que chegaram e sai das redes que nos excluíram.
     fn apply_policies(&mut self) {
-        let me = self.my_id();
-        let mut changed = false;
-        let mut gone = vec![];
-        for (tag, signed) in self.state.policies.clone() {
-            let Some(new) = signed.open(&tag) else { continue };
-            for n in self.config.networks.iter_mut().filter(|n| tag_of(n) == tag) {
-                let old = n.policy.as_ref().and_then(|p| p.open(&tag));
-                if malha_core::policy::supersedes(old.as_ref(), &new) {
-                    n.policy = Some(signed.clone());
-                    changed = true;
-                    if !new.permits(&me) {
-                        gone.push((tag.clone(), n.name.clone(), new.deleted));
-                    }
-                }
-            }
-        }
+        let (changed, gone) = self.config.apply_policies(&self.state);
         if changed {
             self.save();
         }
-        for (tag, name, deleted) in gone {
+        for Gone { tag, name, deleted } in gone {
             self.leave(&tag);
             let what = if deleted {
                 self.t("O dono excluiu a rede", "The owner deleted the network")
@@ -418,11 +373,11 @@ impl Model {
     }
 
     pub fn network(&self, tag: &str) -> Option<&Network> {
-        self.config.networks.iter().find(|n| tag_of(n) == tag)
+        self.config.network(tag)
     }
 
     pub fn leave(&mut self, tag: &str) {
-        self.config.networks.retain(|n| tag_of(n) != tag);
+        self.config.leave(tag);
         self.chats.remove(&ChatTarget::Network(tag.into()));
         self.unread.remove(&ChatTarget::Network(tag.into()));
         self.save();
@@ -430,17 +385,13 @@ impl Model {
     }
 
     pub fn toggle_network(&mut self, tag: &str) {
-        for n in self.config.networks.iter_mut().filter(|n| tag_of(n) == tag) {
-            n.enabled = !n.enabled;
-        }
+        self.config.toggle_network(tag);
         self.save();
         self.push_networks();
     }
 
     pub fn forget_member(&mut self, tag: &str, id: &str) {
-        for n in self.config.networks.iter_mut().filter(|n| tag_of(n) == tag) {
-            n.members.retain(|m| m.id != id);
-        }
+        self.config.forget_member(tag, id);
         self.save();
         self.push_networks();
     }
@@ -458,10 +409,14 @@ impl Model {
 
     pub fn chat_title(&self, target: &ChatTarget) -> String {
         match target {
-            ChatTarget::Network(t) => self.network(t).map(|n| n.name.clone()),
+            ChatTarget::Network(t) => self.network(t).map(|n| n.name.clone())
+                .or_else(|| self.hub_networks().find(|n| tag_of_secret(&n.1.secret) == *t).map(|n| n.1.name.clone())),
             ChatTarget::Peer(id) => self.peer(id).map(|p| p.name.clone()).or_else(|| {
                 let all = self.config.networks.iter().flat_map(|n| &n.members);
-                all.into_iter().find(|m| m.id == *id).map(|m| m.name.clone())
+                all.into_iter().find(|m| m.id == *id).map(|m| m.name.clone()).or_else(|| {
+                    let mut all = self.hub_networks().flat_map(|n| &n.1.members);
+                    all.find(|m| m.id == *id).map(|m| m.name.clone())
+                })
             }),
         }
         .unwrap_or_else(|| "?".into())

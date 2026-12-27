@@ -5,7 +5,7 @@ mod chat;
 mod code;
 mod live;
 mod model;
-mod script;
+mod servers;
 mod style;
 mod tray;
 mod ui;
@@ -41,13 +41,25 @@ fn main() -> anyhow::Result<()> {
         let token = args.get(3).ok_or_else(|| anyhow::anyhow!("falta o arquivo do token"))?;
         return malha_core::daemon::main(port, token.as_ref());
     }
+    // O mesmo programa também é o servidor: `malha servidor --help`.
+    if args.get(1).is_some_and(|a| a == "servidor") {
+        return malha_server::cli::main(args.into_iter().skip(1));
+    }
+    let link = args.get(1).and_then(|a| a.to_str()).map(String::from)
+        .filter(|a| a.starts_with(malha_core::hub::SCHEME));
 
     malha_core::daemon::init_log();
     let config = malha_core::config::Config::load()?;
     // Uma instância por perfil: duas disputariam a mesma identidade.
     let lock = std::fs::File::create(malha_core::config::Config::dir()?.join("lock"))?;
     if lock.try_lock().is_err() {
-        eprintln!("a Malha já está aberta");
+        // Entrega o convite a quem já está aberto.
+        match link {
+            Some(l) => {
+                malha_core::config::write_private(servers::INBOX, l.as_bytes())?;
+            }
+            None => eprintln!("a Malha já está aberta"),
+        }
         return Ok(());
     }
 
@@ -58,7 +70,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     let quit = if tray::AVAILABLE { QuitMode::Explicit } else { QuitMode::LastWindowClosed };
-    gpui_platform::application().with_assets(Assets).with_quit_mode(quit).run(
+    let app = gpui_platform::application().with_assets(Assets).with_quit_mode(quit);
+    // No macOS o link não vem como argumento.
+    app.on_open_urls(|urls| {
+        if let Some(u) = urls.first() {
+            let _ = malha_core::config::write_private(servers::INBOX, u.as_bytes());
+        }
+    });
+    app.run(
         move |cx: &mut App| {
             gpui_component::init(cx);
             let model = cx.new(|cx| model::Model::new(config, cx));
@@ -66,7 +85,11 @@ fn main() -> anyhow::Result<()> {
                 m.refresh(cx);
             });
             tray::install(model.clone(), cx);
-            ui::open(model, cx);
+            servers::register_links();
+            ui::open(model.clone(), cx);
+            if let Some(l) = link {
+                servers::open(model, Some(servers::Page::Invite(l)), cx);
+            }
         },
     );
     drop(lock);

@@ -1,0 +1,3 @@
+*.xcodeproj/
+Nucleo.xcframework/
+build/

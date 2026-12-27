@@ -26,8 +26,8 @@ async fn node(seed: u8) -> anyhow::Result<(Engine, iroh::EndpointAddr, Io)> {
     let (ui, mut events) = mpsc::channel(64);
     tokio::spawn(async move { while events.recv().await.is_some() {} });
     let secret = NetSecret([1; 32]).to_hex();
-    let net = NetCfg { secret, members: vec![], policy: None };
-    let e = Engine::start(ep, PacketIo { from_os, to_os }, None, "n", &[net], ui)?;
+    let net = NetCfg { secret, members: vec![], policy: None, book: None };
+    let e = Engine::start(ep, PacketIo { from_os, to_os, dev: None }, None, "n", &[net], ui)?;
     Ok((e, addr, (tx, rx)))
 }
 
