@@ -214,7 +214,8 @@ jobs:
         run: |
           cd mobile/ios
           xcodebuild -project MalhaVPN.xcodeproj -scheme Malha -configuration Release -sdk iphonesimulator \
-            -arch arm64 -derivedDataPath build CODE_SIGNING_ALLOWED=NO -quiet build
+            -arch arm64 -derivedDataPath build CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- -quiet build
+          # Sem ao menos a assinatura local, o Keychain recusa o aplicativo.
           id=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone [^(]*\(([0-9A-F-]{36})' | grep -oE '[0-9A-F-]{36}')
           xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b
           xcrun simctl install "$id" build/Build/Products/Release-iphonesimulator/Malha.app

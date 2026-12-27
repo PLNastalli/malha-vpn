@@ -27,7 +27,8 @@
 - **Convites.** Um link ou QR Code com validade, limite de usos, senha e aprovação. Dá para revogar na hora.
 - **Servidor seu.** No seu PC, numa VPS ou com Docker, com painel de administração no próprio aplicativo.
 - **Ou sem servidor.** Uma rede com nome e senha funciona só entre os membros.
-- **Filas separadas.** Cada programa tem a sua fila de envio, para um download atrapalhar menos o jogo.
+- **Jogo não espera download.** Cada programa tem a sua fila e a Malha não enche a do roteador: com uma
+  linha de 20 Mbit/s lotada, o atraso caiu de 147 para 25 ms ([medições e custo](docs/TESTES.md#desempenho)).
 - **Várias redes ao mesmo tempo**, cada uma com seus IPs e isolada das outras. Só elas passam pela VPN.
 - **Redes do Radmin VPN**, por um cliente não oficial e opcional.
 - **Sua cara.** Temas, cores, fontes e até a janela inteira redesenhada por código.
@@ -42,7 +43,7 @@
     <td align="center"><img src="docs/imagens/personalizar.png" width="78%" alt="Janela de temas"><br><sub><b>Personalizar.</b> Temas prontos ou o seu.</sub></td>
   </tr>
 </table>
-<!-- celular -->
+<p align="center"><img src="docs/imagens/celular.png" width="62%" alt="Malha no Android: VPN ligada e tela de convite"><br><sub><b>No Android.</b> Telas do emulador.</sub></p>
 
 ## Baixar
 

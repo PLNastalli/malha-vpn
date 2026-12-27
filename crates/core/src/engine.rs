@@ -15,7 +15,7 @@ use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
     endpoint::{
-        Connection, QuicTransportConfig, RecvStream, SendDatagramError, SendStream, presets,
+        Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendDatagramError, SendStream, presets,
     },
 };
 use mainline::async_dht::AsyncDht;
@@ -27,9 +27,12 @@ use tokio::{
 };
 
 use crate::{
-    discovery, frag, ipc,
+    discovery, frag,
+    gate::{Gate, Pass},
+    ipc,
     ipc::{ChatTarget, Link, PeerView, ToUi},
     net::{self, NetSecret},
+    pace::LowDelay,
     policy::{self, Policy, Signed},
     queue::Queue,
     tun::PacketIo,
@@ -40,6 +43,9 @@ const MAX_CTL: usize = 256 * 1024;
 const MAX_CANDIDATES: usize = 512;
 /// Buscas simultâneas na DHT.
 const MAX_SEARCHES: usize = 8;
+/// Conexões que ainda não provaram nada, por endereço e somando as que vêm por relay.
+const MAX_STRANGERS: usize = 16;
+const MAX_RELAYED_STRANGERS: usize = 128;
 const MAX_TEXT: usize = 4000;
 const MAX_NAME: usize = 64;
 
@@ -193,7 +199,8 @@ fn transport() -> QuicTransportConfig {
         .keep_alive_interval(Duration::from_secs(KEEP_ALIVE.load(Relaxed)))
         .max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("prazo válido")))
         // O padrão (Cubic) toma qualquer perda por rede cheia e quase para no Wi-Fi.
-        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        // O BBR não, mas enche a fila do roteador: `LowDelay` põe um teto nele.
+        .congestion_controller_factory(Arc::new(LowDelay::default()))
         .datagram_receive_buffer_size(Some(4 << 20))
         // Curto de propósito: quem espera, espera na nossa fila, que separa os fluxos.
         .datagram_send_buffer_size(16 << 10)
@@ -544,6 +551,7 @@ fn session_id(c: &Connection) -> Result<[u8; 32]> {
 }
 
 async fn accept_loop(s: Arc<Shared>) {
+    let gate = Gate::default();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -553,9 +561,17 @@ async fn accept_loop(s: Arc<Shared>) {
                     inc.refuse();
                     continue;
                 }
+                let pass = match inc.remote_addr() {
+                    IncomingAddr::Ip(a) => gate.enter(Some(a.ip()), MAX_STRANGERS),
+                    _ => gate.enter(None, MAX_RELAYED_STRANGERS),
+                };
+                let Some(pass) = pass else {
+                    inc.refuse();
+                    continue;
+                };
                 let s = s.clone();
                 tasks.spawn(async move {
-                    if let Err(e) = answer(&s, inc).await {
+                    if let Err(e) = answer(&s, inc, pass).await {
                         tracing::debug!("conexão recebida: {e:#}");
                     }
                 });
@@ -565,7 +581,7 @@ async fn accept_loop(s: Arc<Shared>) {
     }
 }
 
-async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming) -> Result<()> {
+async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming, pass: Pass) -> Result<()> {
     let hs = async {
         let conn = inc.await?;
         let (tx, mut rx) = conn.accept_bi().await?;
@@ -581,6 +597,7 @@ async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming) -> Result<()> {
         return Ok(());
     }
     ipc::send(&mut tx, &s.hello(&sid, false, Some(&shared))).await?;
+    drop(pass);
     run_peer(s, conn, false, tx, rx, PeerInfo { name: clean_name(&name), shared }).await
 }
 

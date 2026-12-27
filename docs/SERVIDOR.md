@@ -77,9 +77,14 @@ completo aparece uma única vez.
 - O link só abre se o servidor provar a identidade que está nele.
 - Abrir um link mostra a prévia e pede confirmação. Um servidor desconhecido nem é
   consultado antes disso.
-- Ninguém convida para um papel acima do seu, e o convite para de valer se quem o
-  criou perder o direito de convidar.
-- Expulsar ou banir troca a chave da rede para os que ficam.
+- Só o dono (ou quem administra o servidor) faz convites que dão o papel de administrador. O
+  convite para de valer se quem o criou perder o direito de convidar.
+- Expulsar ou banir troca a chave da rede para os que ficam. Banir do servidor também desliga
+  a pessoa do relay na hora.
+- O aplicativo confere a faixa de IP que o servidor pede: só faixas privadas, e nunca a da sua
+  rede local.
+- Cada endereço de origem pode manter até 32 conexões sem se apresentar, e a senha do servidor
+  aceita 30 tentativas por minuto, somando todo mundo.
 
 Redes P2P comuns (nome e senha, sem servidor) não têm convites: sem um servidor não
 há quem conte usos, revogue ou valide, e um link precisaria carregar a senha.

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use iroh::{SecretKey, address_lookup::memory::MemoryLookup};
 use malha_core::{
     engine::{self, Engine},
-    hub::{self, Hub, InviteSpec, MemberAction, Reply, Request, Role, ServerCfg, Token},
+    hub::{self, Hub, InviteSpec, MemberAction, Reply, Request, Role, ServerCfg, Token, UserAction},
     ipc::{Link, ToUi},
     tun::PacketIo,
 };
@@ -210,6 +210,74 @@ async fn members_talk_directly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_talk_through_our_own_relay() {
     whole_story("relay", false).await;
+}
+
+/// Banir desliga do relay quem já estava nele, e ele não volta.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ban_reaches_the_relay() {
+    let d = dir("relay-ban");
+    let s = server(&d).await;
+    let (k, cfg) = admin_cfg(&d, &s);
+    let a = node(k, cfg, "ana", true).await;
+    a.online().await;
+    let casa = create(&a, "Casa").await;
+    let t = invite(&a, &casa, InviteSpec::default()).await;
+    let clients = async || {
+        let Reply::Status(s) = a.hub.call(Request::Status).await.unwrap() else { panic!() };
+        s.relay_clients
+    };
+    let reach = async |want: u64| {
+        for _ in 0..100 {
+            if clients().await == want {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{} no relay, esperava {want}", clients().await);
+    };
+    // O próprio servidor também usa o relay.
+    reach(1).await;
+    redeem(&key(61), &t, "bia", None).await.unwrap();
+    let b = node(key(61), t.server_cfg(), "bia", false).await;
+    b.online().await;
+    reach(2).await;
+    let ban = Request::User { id: b.id.clone(), action: UserAction::Ban(true) };
+    a.hub.call(ban).await.unwrap();
+    reach(1).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(clients().await, 1, "voltou ao relay depois do banimento");
+    s.stop().await;
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Um endereço cheio de conexões sem apresentação não impede quem já entrou.
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_cannot_fill_the_server() {
+    let d = dir("vagas");
+    let s = server(&d).await;
+    let (k, cfg) = admin_cfg(&d, &s);
+    let a = node(k, cfg.clone(), "ana", true).await;
+    a.online().await;
+    let to = iroh::EndpointAddr::new(cfg.id.parse().unwrap())
+        .with_ip_addr(cfg.addrs[0].parse().unwrap());
+    let mut held = vec![];
+    for n in 0..40u8 {
+        let ep = engine::bind_local(key(100 + n)).await.unwrap();
+        if let Ok(Ok(c)) = timeout(Duration::from_secs(3), ep.connect(to.clone(), hub::ALPN)).await {
+            held.push((ep, c));
+        }
+    }
+    assert_eq!(held.len(), 32);
+    a.hub.call(Request::Status).await.unwrap();
+    // Quando os estranhos saem, a vaga volta.
+    for (ep, _) in &held {
+        ep.close().await;
+    }
+    sleep(Duration::from_millis(500)).await;
+    let ep = engine::bind_local(key(200)).await.unwrap();
+    timeout(Duration::from_secs(3), ep.connect(to, hub::ALPN)).await.unwrap().unwrap();
+    s.stop().await;
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[tokio::test(flavor = "multi_thread")]

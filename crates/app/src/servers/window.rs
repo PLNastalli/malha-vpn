@@ -1046,7 +1046,7 @@ impl Servers {
     fn invite_form(&mut self, server: String, id: String, window: &mut Window, cx: &mut Cx) {
         let role = self.network(&server, &id, cx).map_or(Role::Member, |n| n.role);
         // Ninguém convida para um papel acima do seu.
-        let roles = self.roles(cx).into_iter().take(role as usize + 1).collect();
+        let roles = self.roles(cx).into_iter().take((role as usize).max(1)).collect();
         let t = |pt, en| self.t(pt, en, cx);
         let f = vec![
             (t("Validade (30m, 12h, 7d)", "Expiry (30m, 12h, 7d)"), Field::Text("7d".into())),

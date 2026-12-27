@@ -94,6 +94,22 @@ pub fn range(ip: Ipv4Addr, prefix: u8) -> (u32, u32) {
     (u32::from(ip) & mask, u32::from(ip) | !mask)
 }
 
+pub fn overlap(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
+    let (a, b) = (range(a.0, a.1), range(b.0, b.1));
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// Só faixas privadas: uma faixa pública tiraria sites do ar para os membros, ou
+/// deixaria um servidor mal-intencionado desviar a internet deles.
+pub fn valid_subnet(ip: Ipv4Addr, prefix: u8) -> bool {
+    let inside = |b: [u8; 4], p: u8| {
+        let (b, n) = (range(b.into(), p), range(ip, prefix));
+        n.0 >= b.0 && n.1 <= b.1
+    };
+    (8..=29).contains(&prefix)
+        && (inside([10, 0, 0, 0], 8) || inside([172, 16, 0, 0], 12) || inside([192, 168, 0, 0], 16))
+}
+
 /// Troca a origem de um pacote IPv4 e acerta as somas de verificação.
 pub fn rewrite_src(p: &[u8], new: Ipv4Addr) -> Vec<u8> {
     let mut p = p.to_vec();
@@ -177,6 +193,17 @@ mod tests {
         let q = rewrite_src(&p, Ipv4Addr::new(10, 200, 3, 9));
         assert_eq!((sum(&q[..20]), pseudo(&q)), (0, 0));
         assert_eq!(ipv4_addrs(&q).unwrap().0, Ipv4Addr::new(10, 200, 3, 9));
+    }
+
+    #[test]
+    fn a_server_cannot_ask_for_public_ranges() {
+        for (ip, p) in [([10, 5, 6, 7], 24), ([172, 31, 0, 1], 16), ([192, 168, 1, 1], 29)] {
+            assert!(valid_subnet(ip.into(), p), "{ip:?}/{p}");
+        }
+        for (ip, p) in [([0, 0, 0, 0], 0), ([8, 8, 8, 8], 24), ([10, 0, 0, 1], 7), ([172, 16, 0, 1], 11),
+            ([127, 0, 0, 1], 8), ([10, 0, 0, 1], 33), ([10, 0, 0, 1], 32)] {
+            assert!(!valid_subnet(ip.into(), p), "{ip:?}/{p}");
+        }
     }
 
     #[test]

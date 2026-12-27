@@ -25,10 +25,11 @@ use argon2::{
 };
 use iroh::{
     Endpoint, EndpointId, RelayMode, SecretKey, TransportAddr,
-    endpoint::{Connection, SendStream, presets},
+    endpoint::{Connection, IncomingAddr, SendStream, presets},
 };
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, ServerConfig};
 use malha_core::{
+    gate::{Gate, Pass},
     hub::{
         ALPN, LinkReport, MAX_REPLY, MAX_REQUEST, MemberView, NetworkView, PROTOCOL, Preview,
         Reply, Request, Role, ServerInfo, Settings, Snapshot, Status, Token, UserView,
@@ -45,6 +46,11 @@ use crate::state::State;
 
 const MAX_CONNECTIONS: usize = 4096;
 const MAX_STREAMS: usize = 16;
+/// Conexões ainda sem apresentação, por endereço e somando as que vêm por relay.
+const MAX_STRANGERS: usize = 32;
+const MAX_RELAYED_STRANGERS: usize = 512;
+/// Um dispositivo só precisa de uma; sobra para trocas de rede.
+const MAX_PER_DEVICE: usize = 8;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -141,6 +147,8 @@ struct Shared {
     /// Conferir senha gasta memória de propósito; poucas por vez.
     hashing: Semaphore,
     relay: Mutex<Option<Arc<iroh_relay::server::RelayMetrics>>>,
+    /// Quem está ligado ao relay agora, para tirar os banidos.
+    relay_service: Mutex<Option<iroh_relay::server::http_server::RelayService>>,
     relay_clients: Arc<AtomicU64>,
     system: Mutex<sysinfo::System>,
     started: Instant,
@@ -220,6 +228,7 @@ impl Server {
             limits: Default::default(),
             hashing: Semaphore::new(2),
             relay: Default::default(),
+            relay_service: Default::default(),
             relay_clients: Default::default(),
             system: Default::default(),
             started: Instant::now(),
@@ -237,6 +246,7 @@ impl Server {
             let r = iroh_relay::server::Server::spawn(c).await
                 .with_context(|| format!("não foi possível abrir o relay na porta TCP {}", set.relay_port))?;
             *s.relay.lock().unwrap() = Some(Arc::new(r.metrics().clone()));
+            *s.relay_service.lock().unwrap() = r.relay_service().cloned();
             relay = Some(r);
         }
         let mut tasks = JoinSet::new();
@@ -275,6 +285,8 @@ impl Server {
     pub async fn stop(mut self) {
         let _ = timeout(Duration::from_secs(3), self.s.ep.close()).await;
         self.tasks.shutdown().await;
+        // O relay aponta para nós e nós para ele: sem soltar, a porta ficaria presa.
+        self.s.relay_service.lock().unwrap().take();
         if let Some(r) = self.relay.take() {
             let _ = timeout(Duration::from_secs(3), r.shutdown()).await;
         }
@@ -320,11 +332,24 @@ impl Shared {
         let mut new = cur.clone();
         let r = f(&mut new)?;
         self.data.save(&new)?;
+        let stays = |s: &State, id: &str| s.users.get(id).map_or(s.settings.relay_open, |u| !u.banned);
+        let gone: Vec<String> =
+            cur.users.keys().filter(|id| stays(&cur, id) && !stays(&new, id)).cloned().collect();
         *cur = new;
         drop(cur);
         self.revision.send_modify(|r| *r += 1);
         self.drop_banned();
+        self.drop_from_relay(gone);
         Ok(r)
+    }
+
+    /// O relay só confere quem entra; quem já estava ligado precisa ser desligado.
+    fn drop_from_relay(&self, gone: Vec<String>) {
+        if let Some(r) = &*self.relay_service.lock().unwrap() {
+            for id in gone.iter().filter_map(|id| id.parse().ok()) {
+                r.clients().disconnect(id, None);
+            }
+        }
     }
 
     fn drop_banned(&self) {
@@ -480,6 +505,7 @@ fn argon() -> Argon2<'static> {
 
 async fn accept(s: Arc<Shared>) {
     let mut tasks = JoinSet::new();
+    let gate = Gate::default();
     loop {
         tokio::select! {
             inc = s.ep.accept() => {
@@ -488,11 +514,19 @@ async fn accept(s: Arc<Shared>) {
                     inc.refuse();
                     continue;
                 }
+                let pass = match inc.remote_addr() {
+                    IncomingAddr::Ip(a) => gate.enter(Some(a.ip()), MAX_STRANGERS),
+                    _ => gate.enter(None, MAX_RELAYED_STRANGERS),
+                };
+                let Some(pass) = pass else {
+                    inc.refuse();
+                    continue;
+                };
                 let s = s.clone();
                 tasks.spawn(async move {
                     let Ok(Ok(conn)) = timeout(Duration::from_secs(15), inc.into_future()).await else { return };
                     let id = conn.remote_id().to_string();
-                    let r = serve(&s, &conn, &id).await;
+                    let r = serve(&s, &conn, &id, pass).await;
                     if let Err(e) = r {
                         tracing::debug!("conexão de {}: {e:#}", &id[..10]);
                     }
@@ -521,8 +555,9 @@ fn origin(conn: &Connection) -> Option<SocketAddr> {
     })
 }
 
-async fn serve(s: &Arc<Shared>, conn: &Connection, id: &str) -> Result<()> {
+async fn serve(s: &Arc<Shared>, conn: &Connection, id: &str, pass: Pass) -> Result<()> {
     let mut streams = JoinSet::new();
+    let mut pass = Some(pass);
     let mut known = false;
     loop {
         // Quem ainda não se apresentou não segura a conexão aberta.
@@ -537,9 +572,15 @@ async fn serve(s: &Arc<Shared>, conn: &Connection, id: &str) -> Result<()> {
             let r = hello(s, id, origin(conn), protocol, &name, password).await;
             if r.is_ok() && !known {
                 known = true;
-                let mut live = s.live.lock().unwrap();
-                live.entry(id.into()).or_default().conns.push(conn.clone());
-                drop(live);
+                pass.take();
+                {
+                    let mut live = s.live.lock().unwrap();
+                    let conns = &mut live.entry(id.into()).or_default().conns;
+                    conns.push(conn.clone());
+                    if conns.len() > MAX_PER_DEVICE {
+                        conns.remove(0).close(4u32.into(), b"conexoes demais");
+                    }
+                }
                 s.revision.send_modify(|r| *r += 1);
             }
             let reply = r.map_or_else(|e| Reply::Error(format!("{e:#}")), |_| Reply::Ok);
@@ -612,7 +653,11 @@ async fn hello(
         st.password.clone().filter(|_| !st.users.contains_key(id))
     };
     let ok = match (password, hash) {
-        (Some(p), Some(h)) => s.verify(p, h).await?,
+        (Some(p), Some(h)) => {
+            // Muitas identidades contra a mesma senha também contam juntas.
+            s.limit("senha do servidor".into(), 30)?;
+            s.verify(p, h).await?
+        }
         _ => false,
     };
     s.change(|st| st.hello(id, name, ok, now()))

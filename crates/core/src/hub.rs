@@ -22,7 +22,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::ipc::{self, Book, NetCfg};
+use crate::{
+    ipc::{self, Book, NetCfg},
+    net,
+};
 
 pub const ALPN: &[u8] = b"malha-server/1";
 pub const PROTOCOL: u32 = 1;
@@ -595,7 +598,9 @@ impl NetworkView {
             book: Some(Book {
                 ip: self.ip,
                 prefix: self.prefix,
-                members: others().map(|m| (m.id.clone(), m.ip)).collect(),
+                // Um IP fora da faixa não tem o que fazer aqui.
+                members: others().filter(|m| net::overlap((m.ip, 32), (self.ip, self.prefix)))
+                    .map(|m| (m.id.clone(), m.ip)).collect(),
             }),
         }
     }

@@ -14,7 +14,7 @@ use malha_core::{
         AdminEvent, Banned, InviteSpec, InviteState, InviteView, MemberAction, Reply, Request,
         Role, Settings, UserAction,
     },
-    net::range,
+    net::{overlap, range, valid_subnet},
 };
 use serde::{Deserialize, Serialize};
 
@@ -107,19 +107,9 @@ fn text(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
 }
 
-fn overlap(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
-    let (a, b) = (range(a.0, a.1), range(b.0, b.1));
-    a.0 <= b.1 && b.0 <= a.1
-}
-
-/// Só faixas privadas: uma faixa pública tiraria sites do ar para os membros.
-fn valid_subnet(ip: Ipv4Addr, prefix: u8) -> bool {
-    let inside = |b: [u8; 4], p: u8| {
-        let (b, n) = (range(b.into(), p), range(ip, prefix));
-        n.0 >= b.0 && n.1 <= b.1
-    };
-    (8..=29).contains(&prefix)
-        && (inside([10, 0, 0, 0], 8) || inside([172, 16, 0, 0], 12) || inside([192, 168, 0, 0], 16))
+/// O mesmo que vale para promover alguém: só dá cargo quem está acima dele.
+fn may_give(power: Role, role: Role) -> bool {
+    role == Role::Member || role < power
 }
 
 impl Invite {
@@ -158,7 +148,7 @@ impl Network {
     fn usable(&self, i: &Invite, now: u64) -> bool {
         i.state(now) == InviteState::Active
             && (i.creator == SERVER
-                || self.role(&i.creator).is_some_and(|r| r >= self.invite_role && r >= i.role))
+                || self.role(&i.creator).is_some_and(|r| r >= self.invite_role && may_give(r, i.role)))
     }
 
     fn admit(&mut self, id: &str, role: Role, invite: Option<String>, now: u64) -> Result<()> {
@@ -338,9 +328,10 @@ impl State {
                     .collect()))
             }
             Request::Decide { network, id, accept } => {
-                let (_, n) = self.need(who, &network, Role::Admin)?;
+                let (power, n) = self.need(who, &network, Role::Admin)?;
                 let p = n.pending.remove(&id).context("esse pedido não existe mais")?;
                 if accept {
+                    ensure!(may_give(power, p.role), "só o dono pode aprovar alguém com esse cargo");
                     n.admit(&id, p.role, Some(p.invite), now)?;
                 } else if let Some(i) = n.invites.get_mut(&p.invite) {
                     i.uses = i.uses.saturating_sub(1);
@@ -545,7 +536,7 @@ impl State {
         let power = self.power(who, network)?;
         let n = self.networks.get_mut(network).context("rede não encontrada")?;
         ensure!(power >= n.invite_role, "você não tem permissão para criar convites");
-        ensure!(spec.role <= power && spec.role < Role::Owner,
+        ensure!(may_give(power, spec.role),
             "um convite não pode dar mais permissão do que a sua");
         ensure!(spec.max_uses != Some(0) && spec.ttl != Some(0), "limite inválido");
         if n.invites.len() >= MAX_INVITES {
@@ -701,7 +692,16 @@ mod tests {
         ] {
             assert!(s.apply(who, r, None, 12).is_err(), "{who}");
         }
-        assert!(invite(&mut s, "adm", &n, InviteSpec { role: Role::Owner, ..Default::default() }).is_err());
+        // Nem por convite se dá um cargo que não se pode dar diretamente.
+        for role in [Role::Owner, Role::Admin] {
+            assert!(invite(&mut s, "adm", &n, InviteSpec { role, ..Default::default() }).is_err());
+        }
+        let spec = InviteSpec { role: Role::Admin, approval: true, ..Default::default() };
+        let (_, t) = invite(&mut s, "chefe", &n, spec).unwrap();
+        redeem(&mut s, "quase", &t, 12).unwrap();
+        let ok = Request::Decide { network: n.clone(), id: "quase".into(), accept: true };
+        assert!(s.clone().apply("adm", ok.clone(), None, 12).is_err());
+        s.apply("chefe", ok, None, 12).unwrap();
 
         // Convite de quem perdeu o cargo deixa de valer.
         let (_, t) = invite(&mut s, "adm", &n, InviteSpec::default()).unwrap();

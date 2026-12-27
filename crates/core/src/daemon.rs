@@ -342,8 +342,28 @@ impl Daemon {
         let Some(e) = &self.engine else { return };
         let mut nets: Vec<NetCfg> = vec![];
         self.hub_error = None;
+        // Os endereços desta máquina, menos os que nós mesmos pusemos no adaptador.
+        let ours: Vec<_> = self.applied.iter().filter_map(|n| Some(n.book.as_ref()?.ip)).collect();
+        let local: Vec<_> = e.endpoint().addr().ip_addrs()
+            .filter_map(|a| match a.ip() {
+                std::net::IpAddr::V4(ip) if !ours.contains(&ip) => Some(ip),
+                _ => None,
+            })
+            .collect();
         for n in self.hubs.iter().flat_map(Hub::networks) {
             let Some(b) = &n.book else { continue };
+            // O servidor escolhe a faixa; aqui se confere, para ele não desviar a internet
+            // nem a rede da casa.
+            if !net::valid_subnet(b.ip, b.prefix) {
+                self.hub_error = Some(format!(
+                    "o servidor pediu a faixa {}/{}, que não é privada: a rede ficou de fora", b.ip, b.prefix));
+                continue;
+            }
+            if local.iter().any(|ip| *ip != b.ip && net::overlap((*ip, 32), (b.ip, b.prefix))) {
+                self.hub_error = Some(format!(
+                    "a faixa {}/{} é a mesma da sua rede local: a rede ficou de fora", b.ip, b.prefix));
+                continue;
+            }
             let mine = net::range(b.ip, b.prefix);
             let clash = nets.iter().filter_map(|x| x.book.as_ref()).any(|x| {
                 let r = net::range(x.ip, x.prefix);
