@@ -7,7 +7,7 @@ edition.workspace = true
 malha-core = { path = "../core" }
 anyhow = "1"
 gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11", "wayland"] }
 gpui-component = "1.1"
 gpui-kit-assets = { version = "1.1", features = ["bundled"] }
 serde_json = "1"

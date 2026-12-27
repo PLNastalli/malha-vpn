@@ -2081,12 +2081,8 @@ mod tests {
             pending.last = Instant::now() - Duration::from_secs(1);
         }
         refresh_retry_deadline(&mut e);
-        remote
-            .send_to(
-                &packet(&[1, 0, 0, 0, 0, 1, 0, 42]),
-                e.socket.local_addr().unwrap(),
-            )
-            .unwrap();
+        // `remote` já está conectado; no macOS, `send_to` falharia com EISCONN.
+        remote.send(&packet(&[1, 0, 0, 0, 0, 1, 0, 42])).unwrap();
         e.pump().unwrap();
         assert!(e.pending.is_empty());
         assert!(e.last_receive.elapsed() < Duration::from_secs(1));

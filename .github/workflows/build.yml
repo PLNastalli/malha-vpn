@@ -58,10 +58,9 @@ jobs:
           xvfb-run -a -s "-screen 0 800x600x24" dbus-launch --exit-with-session bash -c '
             ./target/release/malha > malha.log 2>&1 & pid=$!
             sleep 25; import -window root tela-linux.png
-            w=$(xwininfo -root -tree | grep -i malha | head -1 | grep -o "0x[0-9a-f]*" | head -1)
-            [ -z "$w" ] || import -window $w tela-janela.png || true
-            xwininfo -root -tree; echo "cores: $(identify -format %k tela-linux.png)"
-            kill -0 $pid && echo "janela continua aberta"; r=$?; cat malha.log; kill $pid; exit $r'
+            xwininfo -root -tree; n=$(identify -format %k tela-linux.png); echo "cores: $n"
+            kill -0 $pid; r=$?; cat malha.log; kill $pid
+            [ $r = 0 ] && [ "$n" -gt 50 ] || { echo "a janela nao apareceu"; exit 1; }'
       - name: Elevação no Linux
         if: runner.os == 'Linux'
         run: |
