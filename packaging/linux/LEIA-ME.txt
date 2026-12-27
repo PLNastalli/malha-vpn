@@ -1,0 +1,10 @@
+MALHA VPN para Linux (x86_64, glibc 2.35 ou mais nova: Ubuntu 22.04+, Debian 12+, Fedora 36+)
+
+1. Instalar:   sudo ./instalar.sh
+2. Abrir:      "Malha VPN" no menu, ou o comando: malha
+   (sem sudo; ela pede a senha para criar o adaptador de rede)
+3. Rede > Conectar à rede: use o mesmo nome e a mesma senha do seu amigo.
+   Encontrar o outro lado pode levar até um minuto.
+
+Precisa de: pkexec (polkit) e placa de vídeo com driver Vulkan.
+Pelo terminal:  MALHA_LOG=malha_core=debug malha   mostra o que está acontecendo.

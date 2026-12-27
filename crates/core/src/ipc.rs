@@ -1,0 +1,107 @@
+//! Mensagens entre a interface e o motor: JSON com prefixo de tamanho.
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NetCfg {
+    pub secret: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ToEngine {
+    /// Primeira mensagem. `tun: false` roda sem adaptador (testes de interface).
+    Setup { key: String, tun: bool },
+    Power(bool),
+    Name(String),
+    /// Somente as redes ativadas.
+    Networks(Vec<NetCfg>),
+    Firewall(bool),
+    Chat { target: ChatTarget, text: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum ChatTarget {
+    Network(String),
+    Peer(String),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Link {
+    Direct,
+    Relay,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PeerView {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+    pub networks: Vec<String>,
+    pub link: Link,
+    pub rtt_ms: u32,
+    pub rx: u64,
+    pub tx: u64,
+    /// Outro membro já usa o mesmo IP virtual.
+    pub conflict: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct State {
+    pub id: String,
+    pub ip: String,
+    pub power: bool,
+    /// Alcançou a infraestrutura de conexão (relay).
+    pub online: bool,
+    pub error: Option<String>,
+    pub peers: Vec<PeerView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ToUi {
+    State(State),
+    Chat { target: ChatTarget, from: String, name: String, text: String },
+}
+
+pub const MAX_FRAME: usize = 1 << 20;
+
+pub async fn send<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), m: &T) -> Result<()> {
+    let b = serde_json::to_vec(m)?;
+    ensure!(b.len() <= MAX_FRAME, "mensagem grande demais");
+    w.write_all(&(b.len() as u32).to_be_bytes()).await?;
+    w.write_all(&b).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+pub async fn recv<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin), max: usize) -> Result<T> {
+    let n = r.read_u32().await? as usize;
+    ensure!(n <= max, "mensagem grande demais");
+    let mut b = vec![0; n];
+    r.read_exact(&mut b).await?;
+    Ok(serde_json::from_slice(&b)?)
+}
+
+pub fn auth(token: &[u8], side: &str) -> [u8; 32] {
+    let key = blake3::derive_key("malha 2026 ipc token", token);
+    *blake3::keyed_hash(&key, side.as_bytes()).as_bytes()
+}
+
+/// Autenticação mútua: cada lado prova que leu o arquivo do token.
+pub async fn handshake<S>(s: &mut S, token: &[u8], me: &str, other: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    s.write_all(&auth(token, me)).await?;
+    s.flush().await?;
+    let mut got = [0; 32];
+    s.read_exact(&mut got).await?;
+    // blake3::Hash compara em tempo constante.
+    ensure!(
+        blake3::Hash::from_bytes(got) == blake3::Hash::from_bytes(auth(token, other)),
+        "token de IPC inválido"
+    );
+    Ok(())
+}

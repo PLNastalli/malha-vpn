@@ -1,0 +1,119 @@
+//! Identidade das redes e endereçamento virtual.
+
+use std::net::Ipv4Addr;
+
+use anyhow::{Result, anyhow, ensure};
+use argon2::{Algorithm, Argon2, Params, Version};
+
+pub const SUBNET: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
+pub const PREFIX: u8 = 10;
+pub const BROADCAST: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 255);
+pub const MIN_PASSWORD: usize = 6;
+
+/// Segredo de uma rede, derivado do nome e da senha.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NetSecret(pub [u8; 32]);
+
+impl NetSecret {
+    /// Derivação lenta de propósito (Argon2id, 64 MiB): encarece adivinhar a senha.
+    pub fn derive(name: &str, password: &str) -> Result<Self> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "o nome da rede está vazio");
+        ensure!(
+            password.chars().count() >= MIN_PASSWORD,
+            "a senha precisa de pelo menos {MIN_PASSWORD} caracteres"
+        );
+        let salt = blake3::derive_key("malha 2026 network salt", name.to_lowercase().as_bytes());
+        let params = Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| anyhow!("{e}"))?;
+        let mut out = [0; 32];
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(password.as_bytes(), &salt, &mut out)
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(Self(out))
+    }
+
+    pub fn to_hex(&self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self> {
+        Ok(Self(*blake3::Hash::from_hex(s)?.as_bytes()))
+    }
+
+    /// Identificador da rede. Só é revelado a quem já provou conhecer o segredo.
+    pub fn tag(&self) -> String {
+        let t = blake3::derive_key("malha 2026 network tag", &self.0);
+        blake3::Hash::from_bytes(t).to_hex()[..16].to_string()
+    }
+
+    pub fn dht_key(&self) -> [u8; 32] {
+        blake3::derive_key("malha 2026 dht signing key", &self.0)
+    }
+
+    pub fn record_key(&self) -> [u8; 32] {
+        blake3::derive_key("malha 2026 dht record key", &self.0)
+    }
+
+    /// Prova de conhecimento do segredo, presa a esta conexão TLS e ao papel do lado.
+    pub fn proof(&self, session: &[u8; 32], dialer: bool) -> blake3::Hash {
+        let key = blake3::derive_key("malha 2026 membership proof", &self.0);
+        let mut h = blake3::Hasher::new_keyed(&key);
+        h.update(&[dialer as u8]);
+        h.update(session);
+        h.finalize()
+    }
+}
+
+/// IP virtual estável, calculado a partir da chave pública do dispositivo.
+pub fn ip_for(id: &[u8; 32]) -> Ipv4Addr {
+    let h = blake3::derive_key("malha 2026 virtual ip", id);
+    let n = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+    let host = 1 + n % ((1 << (32 - PREFIX as u32)) - 2);
+    Ipv4Addr::from(u32::from(SUBNET) | host)
+}
+
+/// (origem, destino) de um pacote IPv4.
+pub fn ipv4_addrs(p: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    if p.len() < 20 || p[0] >> 4 != 4 {
+        return None;
+    }
+    let at = |i: usize| Ipv4Addr::new(p[i], p[i + 1], p[i + 2], p[i + 3]);
+    Some((at(12), at(16)))
+}
+
+pub fn is_flood(ip: Ipv4Addr) -> bool {
+    ip == BROADCAST || ip.is_broadcast() || ip.is_multicast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_depends_on_name_and_password() {
+        let a = NetSecret::derive("Minha Rede", "senha123").unwrap();
+        assert!(a == NetSecret::derive(" minha rede ", "senha123").unwrap());
+        assert!(a != NetSecret::derive("Minha Rede", "senha124").unwrap());
+        assert!(a != NetSecret::derive("Minha Rede2", "senha123").unwrap());
+        assert!(a == NetSecret::from_hex(&a.to_hex()).unwrap());
+        assert!(NetSecret::derive("x", "123").is_err());
+    }
+
+    #[test]
+    fn proof_is_bound_to_role_and_session() {
+        let s = NetSecret([7; 32]);
+        assert_ne!(s.proof(&[1; 32], true), s.proof(&[1; 32], false));
+        assert_ne!(s.proof(&[1; 32], true), s.proof(&[2; 32], true));
+    }
+
+    #[test]
+    fn ips_stay_in_subnet() {
+        for i in 0..5000u32 {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            let ip = ip_for(&id);
+            assert_eq!(u32::from(ip) >> 22, u32::from(SUBNET) >> 22);
+            assert!(ip != SUBNET && ip != BROADCAST);
+        }
+    }
+}

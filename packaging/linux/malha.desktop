@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Malha VPN
+Comment=VPN ponto a ponto
+Exec=/usr/local/bin/malha
+Icon=malha
+Categories=Network;
+Terminal=false
