@@ -57,6 +57,7 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
+      - sdk: libresolv.tbd
   Tunel:
     type: app-extension
     platform: iOS
@@ -86,6 +87,7 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
+      - sdk: libresolv.tbd
 schemes:
   Malha:
     build:

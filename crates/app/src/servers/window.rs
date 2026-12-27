@@ -990,7 +990,9 @@ impl Servers {
             return div().child(t("Carregando…", "Loading…")).into_any_element();
         };
         let admin = n.role >= Role::Admin;
-        let joined = self.model.read(cx).hub_network(server, id).is_some();
+        // A visão de administrador não traz o IP de quem olha.
+        let mine = self.model.read(cx).hub_network(server, id).map(|h| h.ip);
+        let joined = mine.is_some();
         let requests = if n.pending > 0 { t("Pedidos ●", "Requests ●") } else { t("Pedidos", "Requests") };
         let mut tabs = vec![t("Membros", "Members"), t("Convites", "Invites")];
         if admin {
@@ -1009,7 +1011,7 @@ impl Servers {
         div().flex().flex_col().gap(px(8.))
             .when(!n.description.is_empty(), |d| d.child(div().text_color(p.dim).child(n.description.clone())))
             .child(div().flex().gap(px(14.)).text_color(p.dim)
-                .when(joined, |d| d.child(format!("{}: {}", labels[4], n.ip)))
+                .children(mine.map(|ip| format!("{}: {ip}", labels[4])))
                 .child(format!("{}: {}/{}", labels[5], n.subnet, n.prefix))
                 .child(self.role_name(n.role, cx)))
             .child(div().flex().flex_wrap().gap(px(6.))
