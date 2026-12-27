@@ -733,7 +733,7 @@ impl Servers {
                     .child(line(labels[6], self.role_name(v.role, cx).into(), p))
                     .when_some(expires, |d, e| d.child(line(labels[7], e, p)))
                     .child(line(labels[0], v.server.name.clone(), p))
-                    .child(line(labels[1], addrs(&k), p))
+                    .child(line(labels[1], addrs(k), p))
                     .child(line(labels[2], fingerprint(&k.server.to_string()), p))
                     .when(v.approval, |d| d.child(div().text_color(p.dim).child(approval)))
             })

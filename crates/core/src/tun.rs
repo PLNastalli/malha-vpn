@@ -216,11 +216,10 @@ async fn read(s: std::sync::Weak<Switched>, dev: Arc<tun_rs::AsyncDevice>) {
         let p = Bytes::copy_from_slice(&buf[..n]);
         // 26.0.0.0/8 é do Radmin; difusão geral e multicast vão para os dois.
         let first = if n >= 20 && p[0] >> 4 == 4 { p[16] } else { 0 };
-        if first == 26 || first >= 224 {
-            if let Some(r) = &*s.radmin.lock().unwrap() {
+        if (first == 26 || first >= 224)
+            && let Some(r) = &*s.radmin.lock().unwrap() {
                 let _ = r.try_send(p.clone());
             }
-        }
         if first != 26 {
             let _ = s.main.try_send(p);
         }

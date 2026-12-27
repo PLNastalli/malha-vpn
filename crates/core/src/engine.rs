@@ -396,7 +396,7 @@ impl Shared {
         self.nets.read().unwrap().iter()
             .filter(|n| {
                 let want = n.secret.proof(session, from_dialer);
-                got.iter().any(|g| *g == want) && n.permits_me(&me) && n.permits(&peer)
+                got.contains(&want) && n.permits_me(&me) && n.permits(&peer)
             })
             .map(|n| n.tag.clone())
             .collect()

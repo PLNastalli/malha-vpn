@@ -104,11 +104,10 @@ impl Radmin {
 
     /// Troca entre P2P direto e só relay, refazendo a sessão se preciso.
     pub fn set_relay(&self, relay: bool) {
-        if self.0.relay.swap(relay, Relaxed) != relay {
-            if let Some(h) = &*self.0.session.lock().unwrap() {
+        if self.0.relay.swap(relay, Relaxed) != relay
+            && let Some(h) = &*self.0.session.lock().unwrap() {
                 h.stop.store(true, Relaxed);
             }
-        }
     }
 
     pub fn ip(&self) -> Option<Ipv4Addr> {

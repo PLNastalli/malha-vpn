@@ -14,8 +14,8 @@ Registro para retomar o trabalho. Marque só o que está testado.
 
 ## Etapas
 
-- [ ] 1. Servidor, CLI, relay e convites
-- [ ] 2. Aplicativo: servidores, painel, convites, QR e `malhavpn://`
-- [ ] 3. Android
-- [ ] 4. iOS
-- [ ] 5. Matriz de testes entre plataformas
+- [x] 1. Servidor, CLI, relay e convites
+- [x] 2. Aplicativo: servidores, painel, convites, QR e `malhavpn://`
+- [x] 3. Android: compila e abre no emulador (veja `docs/TESTES.md`)
+- [x] 4. iOS: compila e abre no simulador; a VPN falta testar num aparelho
+- [ ] 5. Matriz de testes entre plataformas, em aparelhos reais
