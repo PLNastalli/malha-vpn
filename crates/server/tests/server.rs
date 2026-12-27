@@ -94,7 +94,7 @@ async fn invite(n: &Node, network: &str, spec: InviteSpec) -> Token {
 }
 
 async fn redeem(key: &SecretKey, t: &Token, name: &str, password: Option<&str>) -> anyhow::Result<Reply> {
-    let ep = engine::bind_local(key.clone()).await?;
+    let ep = engine::bind_independent(key.clone()).await?;
     let r = Request::Redeem { secret: t.secret_hex(), password: password.map(Into::into), name: name.into() };
     let r = hub::once(&ep, &t.server_cfg(), &r).await;
     ep.close().await;
