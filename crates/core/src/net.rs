@@ -88,6 +88,47 @@ pub fn is_flood(ip: Ipv4Addr) -> bool {
     ip == BROADCAST || ip.is_broadcast() || ip.is_multicast()
 }
 
+/// Faixa de uma rede: primeiro e último endereço.
+pub fn range(ip: Ipv4Addr, prefix: u8) -> (u32, u32) {
+    let mask = u32::MAX.checked_shl(32 - prefix.min(32) as u32).unwrap_or(0);
+    (u32::from(ip) & mask, u32::from(ip) | !mask)
+}
+
+/// Troca a origem de um pacote IPv4 e acerta as somas de verificação.
+pub fn rewrite_src(p: &[u8], new: Ipv4Addr) -> Vec<u8> {
+    let mut p = p.to_vec();
+    if p.len() < 20 {
+        return p;
+    }
+    let (old, new) = ([p[12], p[13], p[14], p[15]], new.octets());
+    // RFC 1624: ajusta a soma só pela diferença.
+    let fix = |sum: [u8; 2]| -> [u8; 2] {
+        let mut s = !u16::from_be_bytes(sum) as u32;
+        for i in [0, 2] {
+            s += !u16::from_be_bytes([old[i], old[i + 1]]) as u32;
+            s += u16::from_be_bytes([new[i], new[i + 1]]) as u32;
+        }
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        (!(s as u16)).to_be_bytes()
+    };
+    let sum = fix([p[10], p[11]]);
+    p[10..12].copy_from_slice(&sum);
+    p[12..16].copy_from_slice(&new);
+    let at = (p[0] & 15) as usize * 4;
+    // Só o primeiro fragmento traz o cabeçalho; em UDP, soma zero é "sem soma".
+    let first = u16::from_be_bytes([p[6], p[7]]) & 0x1fff == 0;
+    if p[9] == 17 && first && at >= 20 && p.len() >= at + 8 && p[at + 6..at + 8] != [0, 0] {
+        let mut sum = fix([p[at + 6], p[at + 7]]);
+        if sum == [0, 0] {
+            sum = [0xff, 0xff];
+        }
+        p[at + 6..at + 8].copy_from_slice(&sum);
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +148,35 @@ mod tests {
         let s = NetSecret([7; 32]);
         assert_ne!(s.proof(&[1; 32], true), s.proof(&[1; 32], false));
         assert_ne!(s.proof(&[1; 32], true), s.proof(&[2; 32], true));
+    }
+
+    #[test]
+    fn rewriting_the_source_keeps_checksums_valid() {
+        let sum = |b: &[u8]| {
+            let mut s: u32 = b.chunks(2).map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32).sum();
+            while s >> 16 != 0 {
+                s = (s & 0xffff) + (s >> 16);
+            }
+            !(s as u16)
+        };
+        let pseudo = |p: &[u8]| {
+            let mut b = p[12..20].to_vec();
+            b.extend([0, 17]);
+            b.extend(((p.len() - 20) as u16).to_be_bytes());
+            b.extend(&p[20..]);
+            sum(&b)
+        };
+        let mut p = vec![7; 61];
+        (p[0], p[6], p[7], p[9]) = (0x45, 0, 0, 17);
+        p[10..12].fill(0);
+        p[26..28].fill(0);
+        let c = sum(&p[..20]).to_be_bytes();
+        p[10..12].copy_from_slice(&c);
+        let c = pseudo(&p).to_be_bytes();
+        p[26..28].copy_from_slice(&c);
+        let q = rewrite_src(&p, Ipv4Addr::new(10, 200, 3, 9));
+        assert_eq!((sum(&q[..20]), pseudo(&q)), (0, 0));
+        assert_eq!(ipv4_addrs(&q).unwrap().0, Ipv4Addr::new(10, 200, 3, 9));
     }
 
     #[test]

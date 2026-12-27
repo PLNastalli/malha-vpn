@@ -1,5 +1,7 @@
 //! Mensagens entre a interface e o motor: JSON com prefixo de tamanho.
 
+use std::{collections::HashMap, net::Ipv4Addr};
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -11,6 +13,17 @@ pub struct NetCfg {
     pub secret: String,
     pub members: Vec<String>,
     pub policy: Option<Signed>,
+    /// Presente nas redes de um servidor, que decide quem entra e os IPs.
+    #[serde(default)]
+    pub book: Option<Book>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Book {
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+    /// Identidade e IP dos outros membros autorizados.
+    pub members: HashMap<String, Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +111,9 @@ pub struct PeerView {
     pub rtt_ms: u32,
     pub rx: u64,
     pub tx: u64,
+    /// Pacotes perdidos, em porcentagem.
+    #[serde(default)]
+    pub loss: f32,
     /// Outro membro já usa o mesmo IP virtual.
     pub conflict: bool,
 }

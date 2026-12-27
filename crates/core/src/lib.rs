@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod discovery;
 pub mod engine;
 pub mod frag;
+pub mod hub;
 pub mod ipc;
 pub mod look;
 pub mod net;

@@ -215,6 +215,7 @@ impl Model {
                 secret: n.secret.clone(),
                 members: n.members.iter().map(|m| m.id.clone()).collect(),
                 policy: n.policy.clone(),
+                book: None,
             })
             .collect();
         self.send(ToEngine::Networks(nets));

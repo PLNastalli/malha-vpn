@@ -297,5 +297,5 @@ fn idle_io() -> PacketIo {
         let _keep = keep;
         while rx.recv().await.is_some() {}
     });
-    PacketIo { from_os, to_os }
+    PacketIo { from_os, to_os, dev: None }
 }

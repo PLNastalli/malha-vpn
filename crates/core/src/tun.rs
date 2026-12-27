@@ -26,6 +26,27 @@ pub const RADMIN: Spec = Spec { name: "Malha Radmin", linux: "malha1", prefix: 8
 pub struct PacketIo {
     pub from_os: mpsc::Receiver<Bytes>,
     pub to_os: mpsc::Sender<Bytes>,
+    /// Para acrescentar os IPs das redes de servidores.
+    pub dev: Option<Arc<tun_rs::AsyncDevice>>,
+}
+
+/// Deixa no adaptador exatamente estes IPs além do principal.
+pub fn sync_addresses(
+    dev: &tun_rs::AsyncDevice,
+    have: &mut Vec<(Ipv4Addr, u8)>,
+    want: &[(Ipv4Addr, u8)],
+) -> Result<()> {
+    for a in have.iter().filter(|a| !want.contains(a)) {
+        dev.remove_address(a.0.into()).with_context(|| format!("não foi possível tirar o IP {}", a.0))?;
+    }
+    have.retain(|a| want.contains(a));
+    for a in want {
+        if !have.contains(a) {
+            dev.add_address_v4(a.0, a.1).with_context(|| format!("não foi possível usar o IP {}", a.0))?;
+            have.push(*a);
+        }
+    }
+    Ok(())
 }
 
 pub fn open(ip: Ipv4Addr, spec: &Spec) -> Result<PacketIo> {
@@ -40,6 +61,7 @@ pub fn open(ip: Ipv4Addr, spec: &Spec) -> Result<PacketIo> {
     let (in_tx, from_os) = mpsc::channel(1024);
     let (to_os, mut out_rx) = mpsc::channel::<Bytes>(1024);
     let guard = Arc::new(Shield::default());
+    let handle = dev.clone();
     let (reader, watch) = (dev.clone(), guard.clone());
     tokio::spawn(async move {
         let mut buf = vec![0; 65536];
@@ -66,7 +88,7 @@ pub fn open(ip: Ipv4Addr, spec: &Spec) -> Result<PacketIo> {
             }
         }
     });
-    Ok(PacketIo { from_os, to_os })
+    Ok(PacketIo { from_os, to_os, dev: Some(handle) })
 }
 
 /// Libera (ou bloqueia de novo) conexões de entrada vindas só da rede virtual.

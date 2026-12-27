@@ -21,7 +21,7 @@ struct Node {
 
 fn cfg(nets: &[u8]) -> Vec<NetCfg> {
     nets.iter()
-        .map(|n| NetCfg { secret: NetSecret([*n; 32]).to_hex(), members: vec![], policy: None })
+        .map(|n| NetCfg { secret: NetSecret([*n; 32]).to_hex(), members: vec![], policy: None, book: None })
         .collect()
 }
 
@@ -33,7 +33,7 @@ async fn node(seed: u8, nets: &[u8], dht: Option<mainline::async_dht::AsyncDht>)
     let (to_os, os_out) = mpsc::channel(64);
     let (ui_tx, ui) = mpsc::channel(64);
     let ip = ip_for(ep.id().as_bytes());
-    let io = PacketIo { from_os, to_os };
+    let io = PacketIo { from_os, to_os, dev: None };
     let e = Engine::start(ep, io, dht, &format!("n{seed}"), &cfg(nets), ui_tx).unwrap();
     Node { e, ip, addr, os_in, os_out, ui }
 }
