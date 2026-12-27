@@ -2,15 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::Timelike;
 use gpui::{Context, SystemNotification};
-use malha_core::{hub::Role, ipc::Link, look::Look};
-use rhai::{Array, Dynamic, Map};
+use malha_core::look::Look;
+use rhai::{Array, Map};
 
-use malha_script::Action;
+use malha_script::{Action, app_data, map};
 
 use crate::{
-    model::{Model, tag_of, tag_of_secret},
+    model::Model,
     ui::apply_theme,
 };
 
@@ -33,17 +32,7 @@ fn safe_mode() -> bool {
     std::env::var_os("MALHA_SEGURO").is_some_and(|v| v != "0")
 }
 
-fn map<const N: usize>(items: [(&str, Dynamic); N]) -> Map {
-    items.into_iter().map(|(k, v)| (k.into(), v)).collect()
-}
 
-fn channel(l: Option<Link>) -> &'static str {
-    match l {
-        Some(Link::Direct) => "direto",
-        Some(Link::Relay) => "relay",
-        None => "",
-    }
-}
 
 impl Model {
     pub fn script_on(&self) -> bool {
@@ -146,105 +135,7 @@ impl Model {
 
     /// Só o que aparece na tela. Chaves, senhas e identificadores de acesso ficam fora.
     pub fn app_data(&self) -> Map {
-        let s = &self.state;
-        let mut nets = Array::new();
-        for n in &self.config.networks {
-            let tag = tag_of(n);
-            let owner = self.policy(&tag).map(|p| p.owner).unwrap_or_default();
-            let mut members: Vec<_> = n.members.iter()
-                .map(|x| (x, self.peer(&x.id).filter(|v| v.networks.contains(&tag))))
-                .collect();
-            members.sort_by_key(|(x, v)| (v.is_none(), x.name.to_lowercase()));
-            let members: Array = members.into_iter()
-                .map(|(x, v)| map([
-                    ("id", x.id.clone().into()),
-                    ("nome", x.name.clone().into()),
-                    ("ip", x.ip.clone().into()),
-                    ("online", v.is_some().into()),
-                    ("ping", v.map_or(0, |v| v.rtt_ms as i64).into()),
-                    ("canal", channel(v.map(|v| v.link)).into()),
-                    ("dono", (x.id == owner).into()),
-                    ("recebido", v.map_or(0, |v| v.rx as i64).into()),
-                    ("enviado", v.map_or(0, |v| v.tx as i64).into()),
-                ]).into())
-                .collect();
-            nets.push(map([
-                ("nome", n.name.clone().into()),
-                ("tipo", "p2p".into()),
-                ("ativa", n.enabled.into()),
-                ("dono", (!owner.is_empty() && owner == self.my_id()).into()),
-                ("membros", members.into()),
-                ("id", tag.into()),
-            ]).into());
-        }
-        let me = self.my_id();
-        for (_, n) in self.hub_networks() {
-            let tag = tag_of_secret(&n.secret);
-            let members: Array = n.members.iter().filter(|x| x.id != me)
-                .map(|x| (x, self.peer(&x.id).filter(|v| v.networks.contains(&tag))))
-                .map(|(x, v)| map([
-                    ("id", x.id.clone().into()),
-                    ("nome", x.name.clone().into()),
-                    ("ip", x.ip.to_string().into()),
-                    ("online", x.online.into()),
-                    ("ping", v.map_or(0, |v| v.rtt_ms as i64).into()),
-                    ("canal", channel(v.map(|v| v.link)).into()),
-                    ("dono", (x.role == Role::Owner).into()),
-                    ("recebido", v.map_or(0, |v| v.rx as i64).into()),
-                    ("enviado", v.map_or(0, |v| v.tx as i64).into()),
-                ]).into())
-                .collect();
-            nets.push(map([
-                ("id", tag.into()),
-                ("nome", n.name.clone().into()),
-                ("tipo", "servidor".into()),
-                ("ativa", true.into()),
-                ("dono", (n.role == Role::Owner).into()),
-                ("membros", members.into()),
-            ]).into());
-        }
-        for n in s.radmin.iter().flat_map(|r| &r.networks) {
-            let members: Array = n.members.iter()
-                .map(|x| map([
-                    ("id", x.id.clone().into()),
-                    ("nome", x.name.clone().into()),
-                    ("ip", x.ip.clone().into()),
-                    ("online", x.online.into()),
-                    ("ping", 0_i64.into()),
-                    ("canal", channel(x.link).into()),
-                    ("dono", x.admin.into()),
-                    ("recebido", 0_i64.into()),
-                    ("enviado", 0_i64.into()),
-                ]).into())
-                .collect();
-            nets.push(map([
-                ("id", n.id.clone().into()),
-                ("nome", n.name.clone().into()),
-                ("tipo", "radmin".into()),
-                ("ativa", (!n.pending).into()),
-                ("dono", n.admin.into()),
-                ("membros", members.into()),
-            ]).into());
-        }
-        let now = chrono::Local::now();
-        let clock = map([
-            ("h", (now.hour() as i64).into()),
-            ("m", (now.minute() as i64).into()),
-            ("s", (now.second() as i64).into()),
-        ]);
-        map([
-            ("nome", self.config.name.clone().into()),
-            ("ip", s.ip.clone().into()),
-            ("radmin_ip", s.radmin.as_ref().map(|r| r.ip.clone()).unwrap_or_default().into()),
-            ("idioma", if self.config.english { "en" } else { "pt" }.into()),
-            ("ligada", s.power.into()),
-            ("online", (s.power && s.online).into()),
-            ("iniciando", self.starting.into()),
-            ("escudo", self.config.shield.into()),
-            ("hora", clock.into()),
-            ("vars", self.script.vars.clone().into()),
-            ("redes", nets.into()),
-        ])
+        app_data(&self.config, &self.state, self.starting, &self.script.vars)
     }
 
     /// Avisa o script. Sem clique ninguém autorizou nada: só valem as ações inofensivas.

@@ -26,6 +26,13 @@ pub struct Network {
     pub policy: Option<Signed>,
 }
 
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// No celular é o aplicativo que diz qual é a pasta dele.
+pub fn set_dir(dir: PathBuf) {
+    let _ = DIR.set(dir);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedServer {
     pub name: String,
@@ -102,6 +109,9 @@ impl Default for Config {
 impl Config {
     /// `MALHA_DIR` permite perfis separados (testes, várias instâncias).
     pub fn dir() -> Result<PathBuf> {
+        if let Some(d) = DIR.get() {
+            return Ok(d.clone());
+        }
         if let Some(d) = std::env::var_os("MALHA_DIR") {
             return Ok(d.into());
         }

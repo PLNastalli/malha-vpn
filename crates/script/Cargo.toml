@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 malha-core = { path = "../core" }
 rhai = { version = "1", features = ["serde"] }
 serde_json = "1"

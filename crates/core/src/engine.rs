@@ -181,9 +181,16 @@ pub async fn bind_relay_only(key: SecretKey) -> Result<Endpoint> {
         .transport_config(transport()).bind().await?)
 }
 
+static KEEP_ALIVE: AtomicU64 = AtomicU64::new(5);
+
+/// No celular, menos sinais por minuto poupam o rádio. Vale para conexões novas.
+pub fn set_keep_alive(seconds: u64) {
+    KEEP_ALIVE.store(seconds.clamp(5, 15), Relaxed);
+}
+
 fn transport() -> QuicTransportConfig {
     QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_interval(Duration::from_secs(KEEP_ALIVE.load(Relaxed)))
         .max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("prazo válido")))
         // O padrão (Cubic) toma qualquer perda por rede cheia e quase para no Wi-Fi.
         .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
