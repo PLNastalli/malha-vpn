@@ -2056,6 +2056,11 @@ mod tests {
         e.ingest(&packet(&fragment(4, 1, 2, b"cd"))).unwrap();
         assert!(e.ready.is_empty());
     }
+    /// No macOS a entrega pela interface local não é imediata.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     #[test]
     fn checksum_and_ack_sequence_are_required_before_releasing_pending_send() {
         let (mut e, _remote) = pair();
@@ -2083,6 +2088,7 @@ mod tests {
         refresh_retry_deadline(&mut e);
         // `remote` já está conectado; no macOS, `send_to` falharia com EISCONN.
         remote.send(&packet(&[1, 0, 0, 0, 0, 1, 0, 42])).unwrap();
+        settle();
         e.pump().unwrap();
         assert!(e.pending.is_empty());
         assert!(e.last_receive.elapsed() < Duration::from_secs(1));
@@ -2266,6 +2272,7 @@ mod tests {
         e.incoming = RECEIVE_WINDOW;
         e.ingest(&packet(&reliable(RECEIVE_WINDOW + 1, b"later")))
             .unwrap();
+        settle();
         assert_eq!(remote.recv(&mut received).unwrap(), 16);
         assert_eq!(received[8], 1);
         assert_eq!(u16be(&received, 12).unwrap(), RECEIVE_WINDOW + 1);
