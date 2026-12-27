@@ -139,14 +139,40 @@ fn elevated(exe: &Path, port: u16, token: &Path) -> Result<()> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn elevated(exe: &Path, port: u16, token: &Path) -> Result<()> {
-    let st = std::process::Command::new("pkexec")
-        .arg(exe)
-        .arg("daemon")
-        .arg(port.to_string())
-        .arg(token)
-        .status()
-        .context("pkexec (polkit) não encontrado")?;
-    if !st.success() {
+    use std::process::Command;
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        status.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").split_whitespace().nth(1)
+    };
+    let run = |mut c: Command| c.arg(exe).arg("daemon").arg(port.to_string()).arg(token).status();
+    // Segundo campo de "Uid:" é o usuário efetivo.
+    if field("Uid:") == Some("0") {
+        let mut c = Command::new("env");
+        c.arg("--");
+        anyhow::ensure!(run(c)?.success(), "o serviço falhou");
+        return Ok(());
+    }
+    // Em sandboxes e alguns terminais, `NoNewPrivs` impede qualquer setuid, como
+    // o pkexec. O systemd inicia o motor por fora, também com senha via polkit.
+    let blocked = status.lines().any(|l| l.split_whitespace().eq(["NoNewPrivs:", "1"]));
+    if !blocked {
+        match run(Command::new("pkexec")) {
+            Ok(st) if st.success() => return Ok(()),
+            // 126: a pessoa cancelou o pedido de senha.
+            Ok(st) if st.code() == Some(126) => bail!("permissão de administrador negada"),
+            Ok(st) => eprintln!("pkexec falhou ({st}); tentando o systemd"),
+            Err(e) => eprintln!("pkexec: {e}; tentando o systemd"),
+        }
+    }
+    let mut c = Command::new("systemd-run");
+    c.args(["--quiet", "--collect", "--wait", "--description=Malha VPN", "--"]);
+    if !run(c).is_ok_and(|st| st.success()) {
+        if blocked {
+            bail!(
+                "este ambiente bloqueia privilégios de administrador (NoNewPrivs); \
+                 abra a Malha pelo menu do sistema ou por um terminal comum"
+            );
+        }
         bail!("permissão de administrador negada ou serviço com falha");
     }
     Ok(())

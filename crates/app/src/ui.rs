@@ -1075,7 +1075,13 @@ impl Main {
         NetView {
             name: n.name.clone(),
             enabled: n.enabled,
-            note: (!n.enabled).then(|| m.t("desativada", "disabled")),
+            note: if !n.enabled {
+                Some(m.t("desativada", "disabled"))
+            } else if owner == m.my_id() {
+                Some(m.t("dono", "owner"))
+            } else {
+                None
+            },
             menu: Menu::Net(tag.clone()),
             chat: n.enabled.then(|| ChatTarget::Network(tag.clone())),
             key: tag,
