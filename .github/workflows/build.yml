@@ -35,7 +35,7 @@ jobs:
             clang lld cmake pkg-config libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libssl-dev libzstd-dev libvulkan-dev \
-            mesa-vulkan-drivers xvfb x11-apps imagemagick dbus-x11 fonts-dejavu-core
+            mesa-vulkan-drivers xvfb x11-apps x11-utils imagemagick dbus-x11 fonts-dejavu-core
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
@@ -58,6 +58,8 @@ jobs:
           xvfb-run -a -s "-screen 0 800x600x24" dbus-launch --exit-with-session bash -c '
             ./target/release/malha > malha.log 2>&1 & pid=$!
             sleep 25; import -window root tela-linux.png
+            w=$(xwininfo -root -tree | grep -i malha | head -1 | grep -o "0x[0-9a-f]*" | head -1)
+            [ -z "$w" ] || import -window $w tela-janela.png || true
             xwininfo -root -tree; echo "cores: $(identify -format %k tela-linux.png)"
             kill -0 $pid && echo "janela continua aberta"; r=$?; cat malha.log; kill $pid; exit $r'
       - name: Elevação no Linux
@@ -81,7 +83,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux' && !cancelled()
-        with: { name: tela-linux, path: tela-linux.png, if-no-files-found: ignore }
+        with: { name: tela-linux, path: tela-*.png, if-no-files-found: ignore }
       - name: Empacotar
         run: |
           d="malha-${{ matrix.name }}"; mkdir -p "dist/$d"; cp LICENSE "dist/$d/"; cp crates/openrad/LICENSE "dist/$d/LICENSE-OpenRad"
@@ -96,7 +98,8 @@ jobs:
         with: { name: "malha-${{ matrix.name }}", path: dist/* }
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Publica o que ficou pronto mesmo se faltar máquina para um dos sistemas.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
