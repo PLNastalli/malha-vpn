@@ -1,7 +1,7 @@
 //! Motor da VPN: mantém as conexões entre membros e roteia pacotes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::Ipv4Addr,
     sync::{
         Arc, Mutex, RwLock,
@@ -28,11 +28,12 @@ use crate::{
     discovery, frag, ipc,
     ipc::{ChatTarget, Link, PeerView, ToUi},
     net::{self, NetSecret},
+    policy::{self, Policy, Signed},
     tun::PacketIo,
 };
 
 const ALPN: &[u8] = b"malha/1";
-const MAX_CTL: usize = 64 * 1024;
+const MAX_CTL: usize = 256 * 1024;
 const MAX_CANDIDATES: usize = 512;
 const MAX_TEXT: usize = 4000;
 const MAX_NAME: usize = 64;
@@ -46,6 +47,8 @@ enum Ctl {
     Refresh,
     Members { network: String, ids: Vec<String> },
     Chat { network: Option<String>, text: String },
+    /// Regras do dono da rede; quem recebe confere e repassa.
+    Policy { network: String, policy: Signed },
 }
 
 struct Peer {
@@ -85,6 +88,13 @@ impl Peer {
 struct Net {
     tag: String,
     secret: NetSecret,
+    policy: Option<(Policy, Signed)>,
+}
+
+impl Net {
+    fn permits(&self, id: &str) -> bool {
+        self.policy.as_ref().is_none_or(|p| p.0.permits(id))
+    }
 }
 
 #[derive(Default)]
@@ -186,17 +196,32 @@ impl Engine {
 
     pub fn set_networks(&self, cfg: &[ipc::NetCfg]) -> Result<()> {
         let mut nets = vec![];
-        for c in cfg {
-            let secret = NetSecret::from_hex(&c.secret)?;
-            nets.push(Net { tag: secret.tag(), secret });
+        let mut updated = vec![];
+        {
+            let current = self.s.nets.read().unwrap();
+            for c in cfg {
+                let secret = NetSecret::from_hex(&c.secret)?;
+                let tag = secret.tag();
+                let had = current.iter().find(|n| n.tag == tag).and_then(|n| n.policy.clone());
+                let given = c.policy.clone().and_then(|s| Some((s.open(&tag)?, s)));
+                // A interface pode estar atrasada em relação ao que chegou da rede.
+                let policy = match given {
+                    Some(g) if policy::supersedes(had.as_ref().map(|h| &h.0), &g.0) => {
+                        updated.push((tag.clone(), g.1.clone()));
+                        Some(g)
+                    }
+                    g => had.or(g),
+                };
+                nets.push(Net { tag, secret, policy });
+            }
         }
-        let tags: HashSet<String> = nets.iter().map(|n| n.tag.clone()).collect();
+        // Avisa antes de cortar: quem foi expulso também precisa saber.
+        for (tag, signed) in updated {
+            self.s.send_policy(&tag, &signed);
+        }
         *self.s.nets.write().unwrap() = nets;
-        // Corta na hora o acesso pelas redes desativadas ou abandonadas.
-        let peers: Vec<_> = self.s.peers.read().unwrap().values().cloned().collect();
-        for p in peers {
-            p.info.lock().unwrap().shared.retain(|t| tags.contains(t));
-        }
+        // Corta na hora o acesso pelas redes desativadas, abandonadas ou proibidas.
+        self.s.enforce();
         self.s.rebuild_routes();
         self.s.candidates.lock().unwrap().clear();
         for id in cfg.iter().flat_map(|c| &c.members) {
@@ -261,6 +286,10 @@ impl Engine {
             online: self.s.endpoint.addr().relay_urls().next().is_some(),
             error: None,
             peers,
+            policies: self.s.nets.read().unwrap().iter()
+                .filter_map(|n| Some((n.tag.clone(), n.policy.as_ref()?.1.clone())))
+                .collect(),
+            radmin: None,
         }
     }
 
@@ -279,19 +308,26 @@ impl Shared {
 
     fn proofs(&self, session: &[u8; 32], dialer: bool, only: Option<&[String]>) -> Vec<String> {
         self.nets.read().unwrap().iter()
-            .filter(|n| only.is_none_or(|o| o.contains(&n.tag)))
+            .filter(|n| only.is_none_or(|o| o.contains(&n.tag)) && n.permits(&self.me.to_string()))
             .map(|n| n.secret.proof(session, dialer).to_hex().to_string())
             .collect()
     }
 
     /// Redes em comum provadas pelo outro lado.
-    fn verify(&self, session: &[u8; 32], from_dialer: bool, proofs: &[String]) -> Vec<String> {
+    fn verify(
+        &self,
+        peer: EndpointId,
+        session: &[u8; 32],
+        from_dialer: bool,
+        proofs: &[String],
+    ) -> Vec<String> {
+        let (me, peer) = (self.me.to_string(), peer.to_string());
         let got: Vec<_> =
             proofs.iter().take(256).filter_map(|p| blake3::Hash::from_hex(p).ok()).collect();
         self.nets.read().unwrap().iter()
             .filter(|n| {
                 let want = n.secret.proof(session, from_dialer);
-                got.iter().any(|g| *g == want)
+                got.iter().any(|g| *g == want) && n.permits(&me) && n.permits(&peer)
             })
             .map(|n| n.tag.clone())
             .collect()
@@ -328,6 +364,46 @@ impl Shared {
             }
         }
         *self.routes.write().unwrap() = routes;
+    }
+
+    /// Retira de cada conexão as redes que não valem mais.
+    fn enforce(&self) {
+        let me = self.me.to_string();
+        {
+            let nets = self.nets.read().unwrap();
+            for p in self.peers.read().unwrap().values() {
+                let id = p.id.to_string();
+                p.info.lock().unwrap().shared.retain(|t| {
+                    nets.iter().any(|n| n.tag == *t && n.permits(&me) && n.permits(&id))
+                });
+            }
+        }
+        self.rebuild_routes();
+    }
+
+    fn send_policy(&self, tag: &str, policy: &Signed) {
+        for p in self.peers.read().unwrap().values() {
+            if p.shared().iter().any(|t| t == tag) {
+                let m = Ctl::Policy { network: tag.into(), policy: policy.clone() };
+                let _ = p.ctl.try_send(m);
+            }
+        }
+    }
+
+    fn receive_policy(&self, tag: &str, signed: Signed) {
+        let Some(new) = signed.open(tag) else { return };
+        {
+            let mut nets = self.nets.write().unwrap();
+            let Some(n) = nets.iter_mut().find(|n| n.tag == tag) else { return };
+            if !policy::supersedes(n.policy.as_ref().map(|p| &p.0), &new) {
+                return;
+            }
+            n.policy = Some((new, signed.clone()));
+        }
+        self.send_policy(tag, &signed);
+        self.enforce();
+        // Quem foi readmitido volta por uma nova troca de provas.
+        self.rehello();
     }
 
     /// Conta os membros a todos que estão na mesma rede.
@@ -407,7 +483,7 @@ async fn answer(s: &Arc<Shared>, inc: iroh::endpoint::Incoming) -> Result<()> {
     let (conn, mut tx, rx, first) = timeout(Duration::from_secs(15), hs).await??;
     let sid = session_id(&conn)?;
     let Ctl::Hello { name, proofs } = first else { return Err(anyhow!("esperava Hello")) };
-    let shared = s.verify(&sid, true, &proofs);
+    let shared = s.verify(conn.remote_id(), &sid, true, &proofs);
     if shared.is_empty() {
         conn.close(2u32.into(), b"sem rede em comum");
         return Ok(());
@@ -428,7 +504,7 @@ async fn dial(s: &Arc<Shared>, addr: EndpointAddr) -> Result<()> {
     let (conn, sid, tx, rx, first) =
         timeout(Duration::from_secs(25), hs).await.context("tempo esgotado")??;
     let Ctl::Hello { name, proofs } = first else { return Err(anyhow!("esperava Hello")) };
-    let shared = s.verify(&sid, false, &proofs);
+    let shared = s.verify(conn.remote_id(), &sid, false, &proofs);
     ensure!(!shared.is_empty(), "o outro lado não provou participar da rede");
     let s = s.clone();
     tokio::spawn(async move {
@@ -466,7 +542,9 @@ async fn run_peer(
         conn.close(1u32.into(), b"duplicada");
         return Ok(());
     }
-    s.rebuild_routes();
+    // As regras podem ter mudado entre a verificação e o registro.
+    s.enforce();
+    share_policies(s, &peer);
     s.gossip();
     tracing::info!("conectado a {}", id.fmt_short());
 
@@ -495,11 +573,21 @@ async fn run_peer(
     r
 }
 
+fn share_policies(s: &Shared, p: &Peer) {
+    let shared = p.shared();
+    for n in s.nets.read().unwrap().iter().filter(|n| shared.contains(&n.tag)) {
+        if let Some((_, policy)) = &n.policy {
+            let m = Ctl::Policy { network: n.tag.clone(), policy: policy.clone() };
+            let _ = p.ctl.try_send(m);
+        }
+    }
+}
+
 fn handle_ctl(s: &Arc<Shared>, p: &Arc<Peer>, sid: &[u8; 32], m: Ctl) -> Result<()> {
     match m {
         Ctl::Hello { name, proofs } => {
             // O papel nas provas é o do remetente: o oposto do nosso.
-            let shared = s.verify(sid, !p.dialer, &proofs);
+            let shared = s.verify(p.id, sid, !p.dialer, &proofs);
             if !p.dialer {
                 let _ = p.ctl.try_send(s.hello(sid, false, Some(&shared)));
             }
@@ -510,7 +598,8 @@ fn handle_ctl(s: &Arc<Shared>, p: &Arc<Peer>, sid: &[u8; 32], m: Ctl) -> Result<
                 changed
             };
             if changed {
-                s.rebuild_routes();
+                s.enforce();
+                share_policies(s, p);
                 s.gossip();
             }
         }
@@ -522,6 +611,11 @@ fn handle_ctl(s: &Arc<Shared>, p: &Arc<Peer>, sid: &[u8; 32], m: Ctl) -> Result<
             if p.shared().contains(&network) {
                 ids.iter().filter_map(|i| i.parse().ok()).for_each(|i| s.add_candidate(i));
                 s.wake.notify_waiters();
+            }
+        }
+        Ctl::Policy { network, policy } => {
+            if p.shared().contains(&network) {
+                s.receive_policy(&network, policy);
             }
         }
         Ctl::Chat { network, text } => {

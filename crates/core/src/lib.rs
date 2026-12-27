@@ -7,4 +7,13 @@ pub mod engine;
 pub mod frag;
 pub mod ipc;
 pub mod net;
+pub mod policy;
+pub mod radmin;
 pub mod tun;
+
+pub use iroh::SecretKey;
+
+/// Chave do dispositivo a partir do texto guardado na configuração.
+pub fn secret_key(hex: &str) -> anyhow::Result<SecretKey> {
+    Ok(SecretKey::from_bytes(blake3::Hash::from_hex(hex)?.as_bytes()))
+}

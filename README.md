@@ -4,8 +4,10 @@ Rede local virtual ponto a ponto para Windows, Linux e macOS, escrita em Rust co
 interface em [GPUI](https://gpui.rs). Crie uma rede com nome e senha, passe os dois
 para seus amigos e todos se enxergam como se estivessem na mesma LAN.
 
+Também entra em redes do **Radmin VPN**: escolha o tipo **Radmin** ao criar ou conectar.
+
 > Software novo, ainda sem auditoria de segurança. Projeto independente, sem
-> compatibilidade ou vínculo com outros produtos de VPN.
+> vínculo com a Famatech nem com o Radmin VPN.
 
 ## Usar
 
@@ -13,6 +15,7 @@ Baixe em **Releases**. No Linux: `sudo ./instalar.sh` e abra `malha` (sem sudo).
 O programa pede permissão de administrador para criar o adaptador de rede.
 
 - **Rede > Criar rede** e **Rede > Conectar à rede** usam o mesmo nome e senha.
+- Quem cria uma rede é o **dono** (★): pode expulsar, impedir novos membros e excluir a rede.
 - Clique com o botão direito numa rede ou num membro para ver as ações.
 - No Windows, para hospedar jogos ou compartilhar pastas, ative
   **Configurações > Permitir todos os aplicativos no firewall**.
@@ -27,10 +30,25 @@ O programa pede permissão de administrador para criar o adaptador de rede.
 | Endereços | `100.64.0.0/10`, calculado da chave pública de cada dispositivo |
 | Privilégio | só o motor roda como administrador; a interface, não |
 
+## Modo Radmin
+
+Opcional; o padrão é a rede P2P própria. Usa o núcleo do
+[OpenRad](https://github.com/gringoestrangeiro/openrad) (MIT, cópia em `crates/openrad`).
+
+- É um cliente **não oficial**: registra um dispositivo novo nos servidores da Famatech,
+  que veem seu IP e as redes em que você entra. Confira os termos deles.
+- Os membros se ligam por P2P quando possível. **Configurações > Conexão nas redes
+  Radmin** permite usar só relay.
+- Desligue o Radmin VPN oficial antes: os dois disputam a faixa `26.0.0.0/8`.
+- Sem chat, busca de redes públicas ou aprovação de pedidos.
+
 ## Limites conhecidos
 
-- Não há dono nem moderador: quem tem a senha entra, e não dá para expulsar.
-  Para trocar a senha, crie outra rede. Use senhas longas.
+- As regras do dono são assinadas e aplicadas por cada membro, sem servidor. Um expulso
+  que saiba a senha pode voltar com outra identidade; feche a entrada para impedir.
+- A posse fica na configuração do dispositivo que criou a rede: sem ela, não há como
+  recuperar. Não dá para trocar a senha; crie outra rede. Use senhas longas.
+- Quem entra confia no primeiro dono que os outros membros apresentarem.
 - Só IPv4 (camada 3). Usa a mesma faixa de IP do Tailscale; não ligue os dois juntos.
 - Descobrir membros exige internet, mesmo na mesma LAN.
 - No Linux e no macOS, buscas de partida enviadas a `255.255.255.255` podem sair pela
@@ -39,6 +57,6 @@ O programa pede permissão de administrador para criar o adaptador de rede.
 
 ## Compilar
 
-`cargo build --release`. Testes: `cargo test -p malha-core`.
+`cargo build --release`. Testes: `cargo test -p malha-core -p openrad`.
 
 Licença MIT.

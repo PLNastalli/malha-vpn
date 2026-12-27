@@ -2,12 +2,15 @@
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::policy::Signed;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct NetCfg {
     pub secret: String,
     pub members: Vec<String>,
+    pub policy: Option<Signed>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +23,55 @@ pub enum ToEngine {
     Networks(Vec<NetCfg>),
     Firewall(bool),
     Chat { target: ChatTarget, text: String },
+    /// Modo Radmin. Sem identidade, registra uma nova no serviço deles.
+    /// `relay` proíbe canais P2P diretos entre os membros.
+    Radmin { enabled: bool, relay: bool, identity: Option<String> },
+    RadminNet { id: u64, request: RadminRequest },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum RadminRequest {
+    Join { name: String, password: String },
+    Create { name: String, password: String },
+    Leave(String),
+    Delete(String),
+    Kick { network: String, member: String },
+}
+
+// Escrito à mão para a senha nunca aparecer em registros.
+impl std::fmt::Debug for RadminRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RadminRequest(..)")
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RadminState {
+    pub ip: String,
+    pub online: bool,
+    pub error: Option<String>,
+    pub networks: Vec<RadminNet>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RadminNet {
+    pub id: String,
+    pub name: String,
+    pub admin: bool,
+    /// Aguardando aprovação do administrador.
+    pub pending: bool,
+    pub members: Vec<RadminMember>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RadminMember {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+    pub online: bool,
+    pub admin: bool,
+    /// Presente quando há um canal pronto para tráfego.
+    pub link: Option<Link>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -57,12 +109,18 @@ pub struct State {
     pub online: bool,
     pub error: Option<String>,
     pub peers: Vec<PeerView>,
+    /// Regras em vigor, por identificador de rede.
+    pub policies: Vec<(String, Signed)>,
+    pub radmin: Option<RadminState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToUi {
     State(State),
     Chat { target: ChatTarget, from: String, name: String, text: String },
+    /// Identidade recém-registrada, para a interface guardar.
+    RadminIdentity(String),
+    RadminResult { id: u64, message: String, error: bool },
 }
 
 pub const MAX_FRAME: usize = 1 << 20;

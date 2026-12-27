@@ -21,7 +21,7 @@ struct Node {
 
 fn cfg(nets: &[u8]) -> Vec<NetCfg> {
     nets.iter()
-        .map(|n| NetCfg { secret: NetSecret([*n; 32]).to_hex(), members: vec![] })
+        .map(|n| NetCfg { secret: NetSecret([*n; 32]).to_hex(), members: vec![], policy: None })
         .collect()
 }
 
@@ -132,4 +132,57 @@ async fn members_find_each_other_in_a_dht() {
     assert_eq!(sync(&d2, &s, id(2), &[]).await.unwrap(), [id(1)]);
     assert_eq!(sync(&d1, &s, id(1), &[]).await.unwrap(), [id(2)]);
     assert!(sync(&d1, &NetSecret([8; 32]), id(1), &[]).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_can_kick_close_and_delete() {
+    use malha_core::policy::Policy;
+    let key = SecretKey::from_bytes(&[11; 32]);
+    let tag = NetSecret([1; 32]).tag();
+    let (a, b, c) = (node(11, &[], None).await, node(12, &[1], None).await, node(13, &[1], None).await);
+    let set = |p: &Policy| {
+        let mut n = cfg(&[1]);
+        n[0].policy = Some(p.sign(&key).unwrap());
+        a.e.set_networks(&n).unwrap();
+    };
+    let mut p = Policy::new(tag.clone(), &key);
+    set(&p);
+    let seq = |n: &Node| {
+        n.e.state().policies.iter().find_map(|(t, s)| Some(s.open(t)?.seq)).unwrap_or(0)
+    };
+    a.e.connect_to(b.addr.clone()).await.unwrap();
+    // c só conhece b, e aprende o dono por ele.
+    wait("regras em b", || seq(&b) == 1).await;
+    b.e.connect_to(c.addr.clone()).await.unwrap();
+    wait("regras em c", || seq(&c) == 1).await;
+    a.e.connect_to(c.addr.clone()).await.unwrap();
+    wait("três ligados", || [&a, &b, &c].iter().all(|n| n.e.state().peers.len() == 2)).await;
+
+    // Expulso: todos cortam c, mesmo quem não é o dono.
+    p.seq = 2;
+    p.banned = vec![c.addr.id.to_string()];
+    set(&p);
+    wait("c expulso", || c.e.state().peers.is_empty() && seq(&c) == 2).await;
+    wait("b cortou c", || b.e.state().peers.len() == 1).await;
+    assert!(c.e.connect_to(b.addr.clone()).await.is_err());
+
+    // Readmitido.
+    p.seq = 3;
+    p.banned.clear();
+    set(&p);
+    wait("b soube", || seq(&b) == 3).await;
+
+    // Fechada: quem não está na lista não entra.
+    p.seq = 4;
+    p.closed = true;
+    p.allowed = vec![b.addr.id.to_string()];
+    set(&p);
+    wait("fechada", || seq(&b) == 4).await;
+    let d = node(14, &[1], None).await;
+    assert!(d.e.connect_to(b.addr.clone()).await.is_err());
+
+    p.seq = 5;
+    p.deleted = true;
+    set(&p);
+    wait("excluída", || seq(&b) == 5 && b.e.state().peers.is_empty()).await;
 }

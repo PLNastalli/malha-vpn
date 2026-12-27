@@ -13,6 +13,7 @@ directories = "6"
 futures-lite = "2"
 getrandom = "0.3"
 iroh = "1.7"
+openrad = { path = "../openrad" }
 mainline = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

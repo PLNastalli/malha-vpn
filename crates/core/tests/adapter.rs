@@ -9,7 +9,7 @@ use tokio::{net::UdpSocket, time::timeout};
 #[ignore = "cria um adaptador de rede; exige administrador"]
 async fn real_adapter_carries_packets_both_ways() {
     let (me, other) = (net::ip_for(&[1; 32]), net::ip_for(&[2; 32]));
-    let mut io = tun::open(me).unwrap();
+    let mut io = tun::open(me, &tun::P2P).unwrap();
     let mut sock = None;
     for _ in 0..50 {
         match UdpSocket::bind((me, 0)).await {

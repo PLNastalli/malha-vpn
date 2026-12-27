@@ -5,6 +5,8 @@ use std::{fs, io::Write, path::PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::policy::Signed;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Member {
     pub id: String,
@@ -19,6 +21,9 @@ pub struct Network {
     pub enabled: bool,
     #[serde(default)]
     pub members: Vec<Member>,
+    /// Regras assinadas pelo dono, se a rede tiver um.
+    #[serde(default)]
+    pub policy: Option<Signed>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +37,11 @@ pub struct Config {
     pub english: bool,
     pub firewall: bool,
     pub notifications: bool,
+    /// Modo Radmin: desligado até a primeira rede desse tipo.
+    pub radmin: bool,
+    /// Só relay nas redes Radmin; o normal é P2P direto quando dá.
+    pub radmin_relay: bool,
+    pub radmin_identity: Option<String>,
 }
 
 impl Default for Config {
@@ -50,6 +60,9 @@ impl Default for Config {
             english: false,
             firewall: false,
             notifications: true,
+            radmin: false,
+            radmin_relay: false,
+            radmin_identity: None,
         }
     }
 }

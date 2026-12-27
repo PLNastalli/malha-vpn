@@ -13,8 +13,8 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use malha_core::{
-    config::{Member, Network},
-    ipc::{ChatTarget, Link},
+    config::Network,
+    ipc::{ChatTarget, Link, RadminNet, RadminRequest},
     net::MIN_PASSWORD,
 };
 
@@ -163,6 +163,8 @@ enum Menu {
     Help,
     Net(String),
     Member { network: String, id: String },
+    RadminNet(String),
+    RadminMember { network: String, id: String },
 }
 
 #[derive(Clone, PartialEq)]
@@ -175,9 +177,18 @@ enum Dialog {
     Net(String),
     Member(String),
     Leave(String),
+    Delete(String),
+    Kick { network: String, id: String },
+    RadminNet(String),
+    RadminMember { network: String, id: String },
+    RadminLeave(String),
+    RadminDelete(String),
+    RadminKick { network: String, id: String },
 }
 
 struct Form {
+    /// Tipo de rede escolhido em Criar/Conectar; P2P é o padrão.
+    radmin: bool,
     inputs: Vec<Entity<InputState>>,
     error: Option<SharedString>,
     busy: bool,
@@ -190,6 +201,27 @@ struct Main {
     dialog: Option<(Dialog, Form)>,
     collapsed: HashSet<String>,
     _obs: Subscription,
+}
+
+/// O que a lista precisa para desenhar uma rede de qualquer tipo.
+struct NetView {
+    key: String,
+    name: String,
+    enabled: bool,
+    note: Option<&'static str>,
+    menu: Menu,
+    chat: Option<ChatTarget>,
+    rows: Vec<Row>,
+}
+
+struct Row {
+    link: Option<(Link, u32)>,
+    unread: bool,
+    owner: bool,
+    name: String,
+    ip: String,
+    menu: Menu,
+    chat: Option<ChatTarget>,
 }
 
 type Cx<'a> = Context<'a, Main>;
@@ -293,7 +325,7 @@ impl Main {
         if let Some(first) = inputs.first() {
             first.update(cx, |s, cx| s.focus(window, cx));
         }
-        self.dialog = Some((d, Form { inputs, error: None, busy: false, _subs }));
+        self.dialog = Some((d, Form { radmin: false, inputs, error: None, busy: false, _subs }));
         cx.notify();
     }
 
@@ -309,6 +341,8 @@ impl Main {
             _ if v.first().is_some_and(|n| n.trim().is_empty()) => {
                 Some(self.t("Preencha o nome.", "Enter a name.", cx))
             }
+            // Redes públicas do Radmin não têm senha.
+            Dialog::Join if form.radmin && v[1].is_empty() => None,
             Dialog::Create | Dialog::Join if v[1].chars().count() < MIN_PASSWORD => Some(self.t(
                 "A senha precisa de pelo menos 6 caracteres.",
                 "The password needs at least 6 characters.",
@@ -333,9 +367,16 @@ impl Main {
             Dialog::Create | Dialog::Join => {
                 self.form().busy = true;
                 self.form().error = None;
-                let task = self
-                    .model
-                    .update(cx, |m, cx| m.add_network(v[0].clone(), v[1].clone(), cx));
+                let create = dialog == Dialog::Create;
+                let radmin = self.form().radmin;
+                let (name, password) = (v[0].trim().to_string(), v[1].clone());
+                let task = self.model.update(cx, |m, cx| match (radmin, create) {
+                    (true, true) => {
+                        m.radmin_request(RadminRequest::Create { name, password }, cx)
+                    }
+                    (true, false) => m.radmin_request(RadminRequest::Join { name, password }, cx),
+                    (false, _) => m.add_network(name, password, create, cx),
+                });
                 cx.spawn(async move |this, cx| {
                     let r = task.await;
                     let _ = this.update(cx, |this, cx| {
@@ -358,6 +399,40 @@ impl Main {
 
     fn form(&mut self) -> &mut Form {
         &mut self.dialog.as_mut().expect("diálogo aberto").1
+    }
+
+    fn confirmed(&mut self, d: Dialog, cx: &mut Cx) {
+        self.dialog = None;
+        self.model.update(cx, |m, cx| {
+            let request = match d {
+                Dialog::Leave(t) => { m.leave(&t); None }
+                Dialog::Delete(t) => { m.delete_network(&t); None }
+                Dialog::Kick { network, id } => {
+                    m.edit_policy(&network, |p, _| {
+                        p.allowed.retain(|x| *x != id);
+                        p.banned.push(id);
+                    });
+                    None
+                }
+                Dialog::RadminLeave(n) => Some(RadminRequest::Leave(n)),
+                Dialog::RadminDelete(n) => Some(RadminRequest::Delete(n)),
+                Dialog::RadminKick { network, id } => {
+                    Some(RadminRequest::Kick { network, member: id })
+                }
+                _ => None,
+            };
+            if let Some(r) = request {
+                let task = m.radmin_request(r, cx);
+                cx.spawn(async move |this, cx| {
+                    if let Err(e) = task.await {
+                        let _ = this.update(cx, |m, cx| { m.notice = Some(e); cx.notify() });
+                    }
+                })
+                .detach();
+            }
+            cx.notify();
+        });
+        cx.notify();
     }
 
     // ---- menus
@@ -398,8 +473,42 @@ impl Main {
                 })));
                 let s = self.t("Propriedades", "Properties", cx);
                 items.push((s, true, dialog(Dialog::Net(tag.clone()))));
-                let s = self.t("Sair da rede", "Leave network", cx);
-                items.push((s, true, dialog(Dialog::Leave(tag.clone()))));
+                if self.model.read(cx).owns(tag) {
+                    let policy = self.model.read(cx).policy(tag).unwrap_or_default();
+                    let s = if policy.closed {
+                        self.t("Permitir novos membros", "Allow new members", cx)
+                    } else {
+                        self.t("Impedir novos membros", "Block new members", cx)
+                    };
+                    let t = tag.clone();
+                    items.push((s, true, Box::new(move |this, _, cx| {
+                        this.model.update(cx, |m, cx| {
+                            m.edit_policy(&t, |p, members| {
+                                p.closed = !p.closed;
+                                p.allowed = members.iter().map(|m| m.id.clone()).collect();
+                            });
+                            cx.notify();
+                        })
+                    })));
+                    if !policy.banned.is_empty() {
+                        let s = self.t("Readmitir expulsos", "Readmit removed members", cx);
+                        let t = tag.clone();
+                        items.push((s, true, Box::new(move |this, _, cx| {
+                            this.model.update(cx, |m, cx| {
+                                m.edit_policy(&t, |p, _| {
+                                    let back = std::mem::take(&mut p.banned);
+                                    p.allowed.extend(back);
+                                });
+                                cx.notify();
+                            })
+                        })));
+                    }
+                    let s = self.t("Excluir rede", "Delete network", cx);
+                    items.push((s, true, dialog(Dialog::Delete(tag.clone()))));
+                } else {
+                    let s = self.t("Sair da rede", "Leave network", cx);
+                    items.push((s, true, dialog(Dialog::Leave(tag.clone()))));
+                }
             }
             Menu::Member { network, id } => {
                 let m = self.model.read(cx);
@@ -418,12 +527,48 @@ impl Main {
                 items.push((s, online, Box::new(move |_, _, cx| open_shares(&ip, cx))));
                 let s = self.t("Propriedades e ping", "Properties and ping", cx);
                 items.push((s, true, dialog(Dialog::Member(id.clone()))));
+                if self.model.read(cx).owns(network) {
+                    let d = Dialog::Kick { network: network.clone(), id: id.clone() };
+                    items.push((self.t("Expulsar da rede", "Remove from network", cx), true, dialog(d)));
+                }
                 if !online {
                     let (n, i) = (network.clone(), id.clone());
                     let s = self.t("Remover da lista", "Remove from list", cx);
                     items.push((s, true, Box::new(move |this, _, cx| {
                         this.model.update(cx, |m, cx| { m.forget_member(&n, &i); cx.notify() })
                     })));
+                }
+            }
+            Menu::RadminNet(id) => {
+                let admin = self.model.read(cx).radmin_network(id).is_some_and(|n| n.admin);
+                let s = self.t("Propriedades", "Properties", cx);
+                items.push((s, true, dialog(Dialog::RadminNet(id.clone()))));
+                let s = self.t("Sair da rede", "Leave network", cx);
+                items.push((s, true, dialog(Dialog::RadminLeave(id.clone()))));
+                if admin {
+                    let s = self.t("Excluir rede", "Delete network", cx);
+                    items.push((s, true, dialog(Dialog::RadminDelete(id.clone()))));
+                }
+            }
+            Menu::RadminMember { network, id } => {
+                let n = self.model.read(cx).radmin_network(network).cloned();
+                let admin = n.as_ref().is_some_and(|n| n.admin);
+                let m = n.and_then(|n| n.members.into_iter().find(|m| m.id == *id));
+                let online = m.as_ref().is_some_and(|m| m.link.is_some());
+                let ip = m.map(|m| m.ip).unwrap_or_default();
+                let c = ip.clone();
+                items.push((self.t("Copiar IP", "Copy IP", cx), true, Box::new(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(c.clone()))
+                })));
+                let s = self.t("Pastas compartilhadas", "Shared folders", cx);
+                items.push((s, online, Box::new(move |_, _, cx| open_shares(&ip, cx))));
+                let s = self.t("Propriedades", "Properties", cx);
+                let (network, id) = (network.clone(), id.clone());
+                let d = Dialog::RadminMember { network: network.clone(), id: id.clone() };
+                items.push((s, true, dialog(d)));
+                if admin {
+                    let s = self.t("Expulsar da rede", "Remove from network", cx);
+                    items.push((s, true, dialog(Dialog::RadminKick { network, id })));
                 }
             }
         }
@@ -464,6 +609,12 @@ impl Main {
 
     fn render_dialog(&self, d: &Dialog, form: &Form, p: Palette, cx: &mut Cx) -> AnyElement {
         let m = self.model.read(cx);
+        let kinds = [m.t("P2P (padrão)", "P2P (default)"), "Radmin"];
+        let kind_label = m.t("Tipo de rede", "Network type");
+        let kind_note = m.t(
+            "Compatível com o Radmin VPN oficial. Usa os servidores deles por um cliente não oficial e registra este dispositivo lá.",
+            "Works with the official Radmin VPN. Uses their servers through an unofficial client and registers this device there.",
+        );
         let row = |k: &str, v: String| {
             div()
                 .flex()
@@ -518,6 +669,16 @@ impl Main {
                     |m, v, _| { m.config.english = !v; m.save() }));
                 body.push(self.choice(2, labels[2], onoff, no, p, cx,
                     |m, v, _| { m.config.notifications = v; m.save() }));
+                let label = self.t("Redes Radmin", "Radmin networks", cx);
+                let on = self.model.read(cx).config.radmin;
+                body.push(self.choice(4, label, onoff, on, p, cx, |m, v, _| m.set_radmin(v)));
+                if on {
+                    let label = self.t("Conexão nas redes Radmin", "Radmin connections", cx);
+                    let names = [self.t("P2P", "P2P", cx), self.t("Só relay", "Relay only", cx)];
+                    let direct = !self.model.read(cx).config.radmin_relay;
+                    body.push(self.choice(5, label, names, direct, p, cx,
+                        |m, v, _| m.set_radmin_relay(!v)));
+                }
                 if cfg!(windows) {
                     body.push(self.choice(3, labels[3], onoff, fw, p, cx,
                         |m, v, _| m.set_firewall(v)));
@@ -533,6 +694,17 @@ impl Main {
                         .into_any_element());
                     body.push(row("Online", (on + m.state.power as usize).to_string())
                         .into_any_element());
+                    let owner = match m.policy(tag) {
+                        Some(x) if x.owner == m.my_id() => m.t("Você", "You").to_string(),
+                        Some(x) => m.chat_title(&ChatTarget::Peer(x.owner)),
+                        None => m.t("Sem dono", "None").to_string(),
+                    };
+                    body.push(row(m.t("Dono", "Owner"), owner).into_any_element());
+                    if m.policy(tag).is_some_and(|x| x.closed) {
+                        body.push(row(m.t("Entrada", "Joining"),
+                            m.t("Fechada a novos membros", "Closed to new members").into())
+                            .into_any_element());
+                    }
                     body.push(row("Status", if n.enabled {
                         m.t("Ativada", "Enabled")
                     } else {
@@ -571,27 +743,119 @@ impl Main {
                 body.push(row("ID", id.clone()).into_any_element());
                 m.t("Propriedades", "Properties").to_string()
             }
-            Dialog::Leave(tag) => {
+            Dialog::RadminNet(id) => {
                 confirm = None;
-                let name = m.network(tag).map(|n| n.name.clone()).unwrap_or_default();
-                let q = if m.config.english {
-                    format!("Leave network {name}?")
-                } else {
-                    format!("Deseja sair da rede {name}?")
+                if let Some(n) = m.radmin_network(id) {
+                    let online = n.members.iter().filter(|x| x.online).count() + 1;
+                    let role = if n.pending {
+                        m.t("Aguardando aprovação", "Waiting for approval")
+                    } else if n.admin {
+                        m.t("Administrador", "Administrator")
+                    } else {
+                        m.t("Membro", "Member")
+                    };
+                    body.push(row(m.t("Nome", "Name"), n.name.clone()).into_any_element());
+                    body.push(row(m.t("Tipo", "Type"), "Radmin".into()).into_any_element());
+                    body.push(row(m.t("Função", "Role"), role.into()).into_any_element());
+                    body.push(row(m.t("Membros", "Members"), (n.members.len() + 1).to_string())
+                        .into_any_element());
+                    body.push(row("Online", online.to_string()).into_any_element());
+                }
+                m.t("Propriedades da rede", "Network properties").to_string()
+            }
+            Dialog::RadminMember { network, id } => {
+                confirm = None;
+                let x = m.radmin_network(network)
+                    .and_then(|n| n.members.iter().find(|x| x.id == *id));
+                if let Some(x) = x {
+                    let link = match x.link {
+                        Some(Link::Direct) => m.t("Direto", "Direct"),
+                        Some(Link::Relay) => m.t("Por relay", "Relayed"),
+                        None if x.online => m.t("Conectando…", "Connecting…"),
+                        None => "—",
+                    };
+                    let role = if x.admin {
+                        m.t("Administrador", "Administrator")
+                    } else {
+                        m.t("Membro", "Member")
+                    };
+                    let status = if x.online { "Online" } else { "Offline" };
+                    body.push(row(m.t("Nome", "Name"), x.name.clone()).into_any_element());
+                    body.push(row("IPv4", x.ip.clone()).into_any_element());
+                    body.push(row("Status", status.into()).into_any_element());
+                    body.push(row(m.t("Canal", "Channel"), link.into()).into_any_element());
+                    body.push(row(m.t("Função", "Role"), role.into()).into_any_element());
+                    body.push(row("ID", x.id.clone()).into_any_element());
+                }
+                m.t("Propriedades", "Properties").to_string()
+            }
+            Dialog::Leave(_) | Dialog::Delete(_) | Dialog::Kick { .. }
+            | Dialog::RadminLeave(_) | Dialog::RadminDelete(_) | Dialog::RadminKick { .. } => {
+                confirm = None;
+                let net = |t: &str| m.network(t).map(|n| n.name.clone())
+                    .or_else(|| m.radmin_network(t).map(|n| n.name.clone())).unwrap_or_default();
+                let (q, yes) = match d {
+                    Dialog::Leave(t) | Dialog::RadminLeave(t) => (
+                        format!("{} {}?", m.t("Sair da rede", "Leave network"), net(t)),
+                        m.t("Sair da rede", "Leave"),
+                    ),
+                    Dialog::Delete(t) | Dialog::RadminDelete(t) => (
+                        format!("{} {}? {}", m.t("Excluir a rede", "Delete network"), net(t),
+                            m.t("Todos os membros perdem o acesso.", "Every member loses access.")),
+                        m.t("Excluir", "Delete"),
+                    ),
+                    Dialog::Kick { network, id } | Dialog::RadminKick { network, id } => {
+                        let name = m.radmin_network(network)
+                            .and_then(|n| n.members.iter().find(|x| x.id == *id))
+                            .map(|x| x.name.clone())
+                            .unwrap_or_else(|| m.chat_title(&ChatTarget::Peer(id.clone())));
+                        let mut q = format!("{} {name}?", m.t("Expulsar", "Remove"));
+                        if matches!(d, Dialog::Kick { .. }) {
+                            q.push(' ');
+                            q.push_str(m.t(
+                                "Quem ainda sabe a senha pode voltar com outra identidade; use também “Impedir novos membros”.",
+                                "Anyone who knows the password can return with a new identity; also use “Block new members”.",
+                            ));
+                        }
+                        (q, m.t("Expulsar", "Remove"))
+                    }
+                    _ => unreachable!(),
                 };
-                let (yes, title) = (m.t("Sair da rede", "Leave"), m.t("Confirmar", "Confirm"));
+                let title = m.t("Confirmar", "Confirm").to_string();
                 body.push(div().child(q).into_any_element());
-                let tag = tag.clone();
-                body.push(button("leave", yes, true, p)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model.update(cx, |m, cx| { m.leave(&tag); cx.notify() });
-                        this.dialog = None;
-                        cx.notify();
-                    }))
+                let d = d.clone();
+                body.push(button("confirm", yes, true, p)
+                    .on_click(cx.listener(move |this, _, _, cx| this.confirmed(d.clone(), cx)))
                     .into_any_element());
-                title.to_string()
+                title
             }
         };
+        if matches!(d, Dialog::Create | Dialog::Join) {
+            let radmin = form.radmin;
+            body.push(
+                div().flex().items_center().gap(px(8.))
+                    .child(div().flex_1().child(kind_label))
+                    .child(div().flex().rounded(px(5.)).overflow_hidden().bg(p.hover).children(
+                        kinds.into_iter().enumerate().map(|(i, name)| {
+                            div().id(("kind", i)).px(px(8.)).py(px(3.)).cursor_pointer()
+                                .when((i == 1) == radmin, |d| {
+                                    d.bg(p.accent).text_color(gpui::white())
+                                })
+                                .child(name)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.dialog.is_some() && !this.form().busy {
+                                        this.form().radmin = i == 1;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            if radmin {
+                body.push(div().text_color(p.dim).child(kind_note).into_any_element());
+            }
+        }
         let cancel = if confirm.is_some() {
             self.t("Cancelar", "Cancel", cx)
         } else {
@@ -771,27 +1035,85 @@ impl Main {
                             ),
                     ),
             )
+            .when_some(m.state.radmin.clone(), |d, r| {
+                let text = match (r.error, r.online) {
+                    (Some(e), _) => format!("Radmin: {e}"),
+                    (None, true) => format!("Radmin: {}", r.ip),
+                    (None, false) => format!("Radmin: {}", m.t("conectando…", "connecting…")),
+                };
+                d.child(div().mt(px(6.)).text_color(p.dim).child(text))
+            })
+            .when_some(m.notice.clone(), |d, n| {
+                d.child(div().id("notice").mt(px(6.)).cursor_pointer().text_color(rgb(0xe0a526))
+                    .child(format!("{n}  ✕"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model.update(cx, |m, cx| { m.notice = None; cx.notify() })
+                    })))
+            })
             .when_some(m.error.clone(), |d, e| {
                 d.child(div().mt(px(6.)).text_color(rgb(0xe05555)).child(e))
             })
     }
 
-    fn render_network(&self, i: usize, n: &Network, p: Palette, cx: &mut Cx) -> impl IntoElement {
-        let tag = tag_of(n);
-        let open = n.enabled && !self.collapsed.contains(&tag);
+    fn p2p_view(&self, n: &Network, cx: &App) -> NetView {
         let m = self.model.read(cx);
-        let unread = m.unread.contains(&ChatTarget::Network(tag.clone()));
-        let empty = m.t("Nenhum outro membro ainda", "No other members yet");
-        let disabled = m.t("desativada", "disabled");
-        let mut members: Vec<(Member, Option<(Link, u32)>, bool)> = n.members.iter()
-            .map(|x| {
-                let link = m.peer(&x.id).filter(|v| v.networks.contains(&tag))
-                    .map(|v| (v.link, v.rtt_ms));
-                (x.clone(), link, m.unread.contains(&ChatTarget::Peer(x.id.clone())))
+        let tag = tag_of(n);
+        let owner = m.policy(&tag).map(|p| p.owner).unwrap_or_default();
+        let mut rows: Vec<Row> = n.members.iter()
+            .map(|x| Row {
+                link: m.peer(&x.id).filter(|v| v.networks.contains(&tag))
+                    .map(|v| (v.link, v.rtt_ms)),
+                unread: m.unread.contains(&ChatTarget::Peer(x.id.clone())),
+                owner: x.id == owner,
+                name: x.name.clone(),
+                ip: x.ip.clone(),
+                menu: Menu::Member { network: tag.clone(), id: x.id.clone() },
+                chat: Some(ChatTarget::Peer(x.id.clone())),
             })
             .collect();
-        members.sort_by_key(|(x, l, _)| (l.is_none(), x.name.to_lowercase()));
-        let (t1, t2, t3) = (tag.clone(), tag.clone(), tag.clone());
+        rows.sort_by_key(|x| (x.link.is_none(), x.name.to_lowercase()));
+        NetView {
+            name: n.name.clone(),
+            enabled: n.enabled,
+            note: (!n.enabled).then(|| m.t("desativada", "disabled")),
+            menu: Menu::Net(tag.clone()),
+            chat: n.enabled.then(|| ChatTarget::Network(tag.clone())),
+            key: tag,
+            rows,
+        }
+    }
+
+    fn radmin_view(&self, n: &RadminNet, cx: &App) -> NetView {
+        let m = self.model.read(cx);
+        let mut rows: Vec<Row> = n.members.iter()
+            .map(|x| Row {
+                link: x.link.map(|l| (l, 0)),
+                unread: false,
+                owner: x.admin,
+                name: x.name.clone(),
+                ip: x.ip.clone(),
+                menu: Menu::RadminMember { network: n.id.clone(), id: x.id.clone() },
+                chat: None,
+            })
+            .collect();
+        rows.sort_by_key(|x| (x.link.is_none(), x.name.to_lowercase()));
+        NetView {
+            name: n.name.clone(),
+            enabled: true,
+            note: Some(if n.pending { m.t("aguardando", "pending") } else { "Radmin" }),
+            menu: Menu::RadminNet(n.id.clone()),
+            chat: None,
+            key: n.id.clone(),
+            rows,
+        }
+    }
+
+    fn render_network(&self, i: usize, n: NetView, p: Palette, cx: &mut Cx) -> impl IntoElement {
+        let NetView { key, name, enabled, note, menu, chat, rows } = n;
+        let open = enabled && !self.collapsed.contains(&key);
+        let m = self.model.read(cx);
+        let unread = chat.as_ref().is_some_and(|c| m.unread.contains(c));
+        let empty = m.t("Nenhum outro membro ainda", "No other members yet");
         div()
             .mb(px(6.))
             .rounded(px(8.))
@@ -805,24 +1127,24 @@ impl Main {
                     .items_center()
                     .gap(px(7.))
                     .rounded(px(8.))
-                    .bg(if n.enabled { p.header } else { p.hover.opacity(0.5) })
+                    .bg(if enabled { p.header } else { p.hover.opacity(0.5) })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed.remove(&t1) {
-                            this.collapsed.insert(t1.clone());
+                        if !this.collapsed.remove(&key) {
+                            this.collapsed.insert(key.clone());
                         }
                         cx.notify();
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(
                         move |this, e: &MouseDownEvent, _, cx| {
-                            this.open_menu(Menu::Net(t2.clone()), e.position, cx)
+                            this.open_menu(menu.clone(), e.position, cx)
                         },
                     ))
                     .child(div().w(px(9.)).text_size(px(8.)).child(if open { "▼" } else { "▶" }))
                     .child(div().flex_1().min_w_0().truncate()
-                        .font_weight(gpui::FontWeight::BOLD).child(n.name.clone()))
-                    .when(!n.enabled, |d| d.child(div().text_color(p.dim).child(disabled)))
-                    .when(n.enabled, |d| {
+                        .font_weight(gpui::FontWeight::BOLD).child(name))
+                    .when_some(note, |d, n| d.child(div().text_color(p.dim).child(n)))
+                    .when_some(chat, |d, t| {
                         d.child(
                             div()
                                 .id("netchat")
@@ -830,8 +1152,7 @@ impl Main {
                                     if unread { rgb(0xf0a030).into() } else { p.icon }, 15.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let t = ChatTarget::Network(t3.clone());
-                                    chat::open(this.model.clone(), Some(t), cx);
+                                    chat::open(this.model.clone(), Some(t.clone()), cx);
                                 })),
                         )
                     }),
@@ -840,14 +1161,11 @@ impl Main {
                 d.child(
                     div()
                         .py(px(4.))
-                        .when(members.is_empty(), |d| {
+                        .when(rows.is_empty(), |d| {
                             d.child(div().px(px(18.)).text_color(p.dim).child(empty))
                         })
-                        .children(members.into_iter().enumerate().map(|(j, (x, link, unread))| {
-                            let (menu, id) = (
-                                Menu::Member { network: tag.clone(), id: x.id.clone() },
-                                x.id.clone(),
-                            );
+                        .children(rows.into_iter().enumerate().map(|(j, x)| {
+                            let Row { link, unread, owner, name, ip, menu, chat } = x;
                             let color = if link.is_some() { p.text } else { p.dim };
                             div()
                                 .id(("member", i * 10_000 + j))
@@ -864,17 +1182,19 @@ impl Main {
                                     },
                                 ))
                                 .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
-                                    if e.click_count() == 2 {
-                                        let t = ChatTarget::Peer(id.clone());
-                                        chat::open(this.model.clone(), Some(t), cx);
+                                    if e.click_count() == 2 && chat.is_some() {
+                                        chat::open(this.model.clone(), chat.clone(), cx);
                                     }
                                 }))
                                 .child(signal(link, p))
-                                .child(div().flex_1().min_w_0().truncate().child(x.name))
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .when(owner, |d| {
+                                    d.child(div().mr(px(4.)).text_color(rgb(0xe0b03a)).child("★"))
+                                })
                                 .when(unread, |d| {
                                     d.child(chat_icon(rgb(0xf0a030).into(), 12.))
                                 })
-                                .child(div().w(px(100.)).flex_none().text_right().child(x.ip))
+                                .child(div().w(px(100.)).flex_none().text_right().child(ip))
                         })),
                 )
             })
@@ -925,7 +1245,10 @@ impl Render for Main {
             .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD)
                 .text_color(p.accent).child("MALHA"))
             .child(div().text_size(px(16.)).text_color(p.dim).child("VPN"));
-        let list: Vec<_> = networks.iter().enumerate()
+        let radmin = self.model.read(cx).state.radmin.clone();
+        let mut views: Vec<NetView> = networks.iter().map(|n| self.p2p_view(n, cx)).collect();
+        views.extend(radmin.iter().flat_map(|r| &r.networks).map(|n| self.radmin_view(n, cx)));
+        let list: Vec<_> = views.into_iter().enumerate()
             .map(|(i, n)| self.render_network(i, n, p, cx).into_any_element())
             .collect();
         let menu = self.menu.clone().map(|(menu, at)| {

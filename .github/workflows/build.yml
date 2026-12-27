@@ -42,7 +42,7 @@ jobs:
       - name: Compilar
         run: cargo build --release --locked -p malha
       - name: Testes
-        run: cargo test --release --locked -p malha-core
+        run: cargo test --release --locked -p malha-core -p openrad --lib --tests
       - name: Adaptador de rede real
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
@@ -54,17 +54,18 @@ jobs:
       - name: Interface no Linux
         if: runner.os == 'Linux'
         run: |
-          export MALHA_NO_TUN=1 MALHA_DIR="$RUNNER_TEMP/perfil"
+          export MALHA_LOG=info,gpui=debug,gpui_linux=debug,gpui_wgpu=debug RUST_LOG=info MALHA_NO_TUN=1 MALHA_DIR="$RUNNER_TEMP/perfil"
           xvfb-run -a -s "-screen 0 800x600x24" dbus-launch --exit-with-session bash -c '
             ./target/release/malha > malha.log 2>&1 & pid=$!
             sleep 25; import -window root tela-linux.png
+            xwininfo -root -tree; echo "cores: $(identify -format %k tela-linux.png)"
             kill -0 $pid && echo "janela continua aberta"; r=$?; cat malha.log; kill $pid; exit $r'
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux' && !cancelled()
         with: { name: tela-linux, path: tela-linux.png, if-no-files-found: ignore }
       - name: Empacotar
         run: |
-          d="malha-${{ matrix.name }}"; mkdir -p "dist/$d"; cp LICENSE "dist/$d/"
+          d="malha-${{ matrix.name }}"; mkdir -p "dist/$d"; cp LICENSE "dist/$d/"; cp crates/openrad/LICENSE "dist/$d/LICENSE-OpenRad"
           case "$RUNNER_OS" in
             Linux) cp target/release/malha packaging/linux/* "dist/$d/"; chmod +x "dist/$d/instalar.sh"
                    tar -C dist -czf "dist/$d.tar.gz" "$d" ;;

@@ -35,6 +35,7 @@ fn main() -> anyhow::Result<()> {
         return malha_core::daemon::main(port, token.as_ref());
     }
 
+    malha_core::daemon::init_log();
     let config = malha_core::config::Config::load()?;
     // Uma instância por perfil: duas disputariam a mesma identidade.
     let lock = std::fs::File::create(malha_core::config::Config::dir()?.join("lock"))?;

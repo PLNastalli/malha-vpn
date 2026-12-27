@@ -10,18 +10,24 @@ use tokio::{net::TcpStream, sync::mpsc, time::timeout};
 use crate::{
     engine::{self, Engine},
     ipc::{self, NetCfg, State, ToEngine, ToUi},
-    net::ip_for,
+    net::{self, ip_for},
+    radmin::Radmin,
     tun::{self, PacketIo},
 };
 
-pub fn main(port: u16, token: &Path) -> Result<()> {
-    tracing_subscriber::fmt()
+/// Registros em stderr, filtrados por `MALHA_LOG`.
+pub fn init_log() {
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("MALHA_LOG")
                 .unwrap_or_else(|_| "malha_core=info".into()),
         )
         .with_writer(std::io::stderr)
-        .init();
+        .try_init();
+}
+
+pub fn main(port: u16, token: &Path) -> Result<()> {
+    init_log();
     let token = std::fs::read(token).context("token de IPC")?;
     tokio::runtime::Runtime::new()?.block_on(run(port, token))
 }
@@ -33,6 +39,11 @@ struct Daemon {
     name: String,
     nets: Vec<NetCfg>,
     firewall: bool,
+    radmin_firewall: bool,
+    radmin_on: bool,
+    radmin_relay: bool,
+    radmin_identity: Option<String>,
+    radmin: Option<Radmin>,
     engine: Option<Engine>,
     error: Option<String>,
     ui: mpsc::Sender<ToUi>,
@@ -60,7 +71,7 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
     let (ui, mut ui_rx) = mpsc::channel(256);
     let mut d = Daemon {
         key, tun, ui, power: false, name: String::new(), nets: vec![],
-        firewall: false, engine: None, error: None,
+        firewall: false, radmin_firewall: false, radmin_on: false, radmin_relay: false, radmin_identity: None, radmin: None, engine: None, error: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last = None;
@@ -71,10 +82,19 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
                 None => break, // a interface fechou
             },
             Some(m) = ui_rx.recv() => {
+                if let ToUi::RadminIdentity(i) = &m {
+                    d.radmin_identity = Some(i.clone());
+                }
                 if ipc::send(&mut w, &m).await.is_err() { break }
                 continue;
             }
-            _ = tick.tick() => {}
+            _ = tick.tick() => {
+                // A regra do adaptador Radmin espera o IP dele.
+                let ready = d.radmin.as_ref().is_some_and(|r| r.ip().is_some());
+                if d.firewall && !d.radmin_firewall && ready {
+                    d.apply_firewall(true).await;
+                }
+            }
         }
         let st = d.state();
         if last.as_ref() != Some(&st) {
@@ -113,6 +133,22 @@ impl Daemon {
                     self.apply_firewall(on).await;
                 }
             }
+            ToEngine::Radmin { enabled, relay, identity } => {
+                self.radmin_relay = relay;
+                if let Some(r) = &self.radmin {
+                    r.set_relay(relay);
+                }
+                self.radmin_on = enabled;
+                self.radmin_identity = identity.or(self.radmin_identity.take());
+                self.sync_radmin(self.power).await;
+            }
+            ToEngine::RadminNet { id, request } => match &self.radmin {
+                Some(r) => r.request(id, request),
+                None => {
+                    let message = "ligue a VPN para usar redes Radmin".into();
+                    let _ = self.ui.try_send(ToUi::RadminResult { id, message, error: true });
+                }
+            },
             ToEngine::Chat { target, text } => {
                 if let Some(e) = &self.engine {
                     e.chat(&target, &text);
@@ -122,16 +158,43 @@ impl Daemon {
     }
 
     async fn apply_firewall(&mut self, on: bool) {
-        if self.tun
-            && let Err(e) = tun::firewall(ip_for(self.key.public().as_bytes()), on).await
-        {
+        if !self.tun {
+            return;
+        }
+        let ip = ip_for(self.key.public().as_bytes());
+        let mut r = tun::firewall(tun::P2P.name, ip, net::PREFIX, on).await;
+        // O IP do Radmin só é conhecido depois da conexão; a sub-rede basta.
+        let ip = self.radmin.as_ref().and_then(|r| r.ip());
+        if let Some(ip) = ip.or((!on).then_some(std::net::Ipv4Addr::new(26, 0, 0, 1))) {
+            r = r.and(tun::firewall(tun::RADMIN.name, ip, tun::RADMIN.prefix, on).await);
+        }
+        self.radmin_firewall = on && ip.is_some();
+        if let Err(e) = r {
             self.error = Some(format!("{e:#}"));
         }
+    }
+
+    async fn sync_radmin(&mut self, power: bool) {
+        let want = power && self.radmin_on;
+        if !want {
+            self.radmin = None;
+        } else if self.radmin.is_none() {
+            let tun = self.tun;
+            self.radmin = Some(Radmin::start(
+                self.radmin_identity.clone(),
+                self.radmin_relay,
+                self.name.clone(),
+                Box::new(move |ip| if tun { tun::open(ip, &tun::RADMIN) } else { Ok(idle_io()) }),
+                self.ui.clone(),
+            ));
+        }
+        self.radmin_firewall = false;
     }
 
     async fn set_power(&mut self, on: bool) {
         if on == self.engine.is_some() {
             self.power = on;
+            self.sync_radmin(on).await;
             return;
         }
         self.error = None;
@@ -154,11 +217,12 @@ impl Daemon {
             }
         }
         self.power = self.engine.is_some();
+        self.sync_radmin(self.power).await;
     }
 
     async fn start(&self) -> Result<Engine> {
         let io = if self.tun {
-            tun::open(ip_for(self.key.public().as_bytes()))?
+            tun::open(ip_for(self.key.public().as_bytes()), &tun::P2P)?
         } else {
             idle_io()
         };
@@ -178,6 +242,7 @@ impl Daemon {
         };
         s.power = self.power;
         s.error = self.error.clone();
+        s.radmin = self.radmin.as_ref().map(Radmin::state);
         s
     }
 }
