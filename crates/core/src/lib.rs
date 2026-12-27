@@ -10,6 +10,7 @@ pub mod ipc;
 pub mod look;
 pub mod net;
 pub mod policy;
+pub mod profile;
 pub mod queue;
 pub mod radmin;
 pub mod shield;

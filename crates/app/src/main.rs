@@ -5,7 +5,6 @@ mod chat;
 mod code;
 mod live;
 mod model;
-mod script;
 mod servers;
 mod style;
 mod tray;

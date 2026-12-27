@@ -7,9 +7,10 @@ use gpui::{Context, SystemNotification};
 use malha_core::{hub::Role, ipc::Link, look::Look};
 use rhai::{Array, Dynamic, Map};
 
+use malha_script::Action;
+
 use crate::{
     model::{Model, tag_of, tag_of_secret},
-    script::Action,
     ui::apply_theme,
 };
 

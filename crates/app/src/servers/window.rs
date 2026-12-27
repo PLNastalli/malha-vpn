@@ -16,9 +16,10 @@ use malha_core::{
         AdminEvent, Banned, InviteSpec, InviteState, InviteView, MemberAction, NetworkView,
         Preview, Reply, Request, Role, Settings, Status, Token, UserAction, UserView,
     },
+    profile::{fingerprint, parse_duration, parse_server, parse_subnet},
 };
 
-use super::{fingerprint, host_dir, is_invite, parse_server};
+use super::{host_dir, is_invite};
 use crate::{
     model::Model,
     ui::{Palette, bar_shadow, button, bytes, palette, titlebar, window_options},
@@ -173,11 +174,6 @@ fn qr(text: &str) -> Option<Arc<Image>> {
         side * 6
     );
     Some(Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())))
-}
-
-fn parse_subnet(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
-    let (ip, p) = s.split_once('/')?;
-    Some((ip.trim().parse().ok()?, p.trim().parse().ok()?))
 }
 
 impl Servers {
@@ -549,11 +545,11 @@ impl Servers {
         let num = |i: usize| v[i].parse::<u32>().map_err(|_| bad.to_string());
         let limit = |i: usize| some(i).map(|x| x.parse::<u32>().map_err(|_| bad.to_string())).transpose();
         let ttl = |i: usize| some(i)
-            .map(|x| malha_server::cli::duration(&x).map_err(|_| bad_ttl.to_string())).transpose();
+            .map(|x| parse_duration(&x).map_err(|_| bad_ttl.to_string())).transpose();
         let built: Result<(String, Request), String> = match f.kind.clone() {
             Kind::AddServer => {
                 match parse_server(&v[0]) {
-                    Some(mut cfg) => {
+                    Ok(mut cfg) => {
                         cfg.password = some(1);
                         let page = Page::Server(cfg.id.clone());
                         let name = cfg.addrs[0].clone();
@@ -561,7 +557,7 @@ impl Servers {
                         (self.form, self.page, self.tab) = (None, page, 0);
                         return cx.notify();
                     }
-                    None => Err(self.t("Use o formato identidade@endereço:porta.",
+                    Err(_) => Err(self.t("Use o formato identidade@endereço:porta.",
                         "Use the format identity@address:port.", cx).into()),
                 }
             }
@@ -580,7 +576,7 @@ impl Servers {
                 return cx.notify();
             }
             Kind::Create(server) => {
-                let subnet = some(2).map(|s| parse_subnet(&s).ok_or_else(|| self.t(
+                let subnet = some(2).map(|s| parse_subnet(&s).map_err(|_| self.t(
                     "Faixa de IPs: use o formato 10.50.0.0/24.", "IP range: use 10.50.0.0/24.", cx)
                     .to_string())).transpose();
                 subnet.map(|subnet| (server, Request::Create {

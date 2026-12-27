@@ -74,9 +74,24 @@ fn drop_privileges(token: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Quem abre o adaptador de rede.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Adapter {
+    /// Ninguém: os pacotes são descartados.
+    None,
+    /// Este processo, com privilégio de administrador.
+    System,
+    /// O sistema do celular, a pedido (`ToUi::OpenTun`).
+    External,
+}
+
 struct Daemon {
     key: SecretKey,
-    tun: bool,
+    adapter: Adapter,
+    #[cfg(unix)]
+    switch: Option<tun::Switch>,
+    /// IPs pedidos por último ao sistema do celular.
+    asked: Vec<(Ipv4Addr, u8)>,
     power: bool,
     name: String,
     nets: Vec<NetCfg>,
@@ -108,10 +123,8 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
     let ToEngine::Setup { key, tun } = ipc::recv(&mut r, ipc::MAX_FRAME).await? else {
         bail!("esperava Setup");
     };
-    let key = SecretKey::from_bytes(blake3::Hash::from_hex(&key)?.as_bytes());
-
     // recv não pode ser cancelado no meio de uma mensagem; por isso a tarefa própria.
-    let (cmd_tx, mut cmd) = mpsc::channel::<ToEngine>(64);
+    let (cmd_tx, cmd) = mpsc::channel::<ToEngine>(64);
     tokio::spawn(async move {
         while let Ok(m) = ipc::recv(&mut r, ipc::MAX_FRAME).await {
             if cmd_tx.send(m).await.is_err() {
@@ -119,9 +132,39 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
             }
         }
     });
+    let (out, mut out_rx) = mpsc::channel(256);
+    let adapter = if tun { Adapter::System } else { Adapter::None };
+    let work = serve(&key, adapter, cmd, out);
+    let write = async {
+        while let Some(m) = out_rx.recv().await {
+            if ipc::send(&mut w, &m).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        r = &mut work => r,
+        // A interface parou de ler: encerra a sessão com calma.
+        _ = write => work.await,
+    }
+}
+
+/// Uma sessão inteira. Termina quando `cmd` fecha. O desktop a roda num processo
+/// separado; o celular, dentro do serviço de VPN.
+pub async fn serve(
+    key: &str,
+    adapter: Adapter,
+    mut cmd: mpsc::Receiver<ToEngine>,
+    out: mpsc::Sender<ToUi>,
+) -> Result<()> {
+    let key = SecretKey::from_bytes(blake3::Hash::from_hex(key)?.as_bytes());
     let (ui, mut ui_rx) = mpsc::channel(256);
     let mut d = Daemon {
-        key, tun, ui, power: false, name: String::new(), nets: vec![],
+        key, adapter, ui, power: false,
+        #[cfg(unix)]
+        switch: None,
+        asked: vec![], name: String::new(), nets: vec![],
         firewall: false, radmin_firewall: false, radmin_on: false, radmin_relay: false, radmin_identity: None, radmin: None, engine: None, error: None,
         servers: vec![], hubs: vec![], independent: false, dev: None, lookup: MemoryLookup::new(),
         extra: vec![], applied: vec![], hub_error: None,
@@ -138,7 +181,7 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
                 if let ToUi::RadminIdentity(i) = &m {
                     d.radmin_identity = Some(i.clone());
                 }
-                if ipc::send(&mut w, &m).await.is_err() { break }
+                if out.send(m).await.is_err() { break }
                 continue;
             }
             _ = tick.tick() => {
@@ -148,11 +191,12 @@ async fn run(port: u16, token: Vec<u8>) -> Result<()> {
                     d.apply_firewall(true).await;
                 }
                 d.sync_hubs();
+                d.ask_tun();
             }
         }
         let st = d.state();
         if last.as_ref() != Some(&st) {
-            if ipc::send(&mut w, &ToUi::State(st.clone())).await.is_err() {
+            if out.send(ToUi::State(st.clone())).await.is_err() {
                 break;
             }
             last = Some(st);
@@ -214,6 +258,22 @@ impl Daemon {
                 }
             }
             ToEngine::Independent(_) => {}
+            ToEngine::Tun(fd) => {
+                #[cfg(unix)]
+                if let Some(s) = &self.switch
+                    && let Err(e) = s.set(fd)
+                {
+                    self.error = Some(format!("{e:#}"));
+                }
+                let _ = fd;
+            }
+            ToEngine::NetworkChange => {
+                if let Some(e) = &self.engine {
+                    let ep = e.endpoint().clone();
+                    tokio::spawn(async move { ep.network_change().await });
+                    self.hubs.iter().for_each(Hub::retry);
+                }
+            }
             ToEngine::Hub { id, server, request } => {
                 let call = self.hubs.iter().find(|h| h.cfg().id == server).map(|h| h.call(request));
                 let ui = self.ui.clone();
@@ -316,6 +376,7 @@ impl Daemon {
         }
         let want: Vec<_> =
             nets.iter().filter_map(|n| n.book.as_ref()).map(|b| (b.ip, b.prefix)).collect();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(dev) = &self.dev
             && let Err(e) = tun::sync_addresses(dev, &mut self.extra, &want)
         {
@@ -325,8 +386,21 @@ impl Daemon {
         self.push_networks();
     }
 
+    /// Pede ao sistema do celular um adaptador com os IPs de agora.
+    fn ask_tun(&mut self) {
+        if self.adapter != Adapter::External || self.engine.is_none() {
+            return;
+        }
+        let mut want = vec![(ip_for(self.key.public().as_bytes()), net::PREFIX)];
+        want.extend(self.applied.iter().filter_map(|n| n.book.as_ref()).map(|b| (b.ip, b.prefix)));
+        want.extend(self.radmin.as_ref().and_then(Radmin::ip).map(|ip| (ip, tun::RADMIN.prefix)));
+        if want != self.asked && self.ui.try_send(ToUi::OpenTun(want.clone())).is_ok() {
+            self.asked = want;
+        }
+    }
+
     async fn apply_firewall(&mut self, on: bool) {
-        if !self.tun {
+        if self.adapter != Adapter::System {
             return;
         }
         let ip = ip_for(self.key.public().as_bytes());
@@ -347,12 +421,26 @@ impl Daemon {
         if !want {
             self.radmin = None;
         } else if self.radmin.is_none() {
-            let tun = self.tun;
+            let adapter = self.adapter;
+            #[cfg(unix)]
+            let switch = self.switch.clone();
             self.radmin = Some(Radmin::start(
                 self.radmin_identity.clone(),
                 self.radmin_relay,
                 self.name.clone(),
-                Box::new(move |ip| if tun { tun::open(ip, &tun::RADMIN) } else { Ok(idle_io()) }),
+                Box::new(move |ip| {
+                    let _ = ip;
+                    Ok(match adapter {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        Adapter::System => tun::open(ip, &tun::RADMIN)?,
+                        #[cfg(unix)]
+                        Adapter::External => match &switch {
+                            Some(s) => s.radmin(),
+                            None => idle_io(),
+                        },
+                        _ => idle_io(),
+                    })
+                }),
                 self.ui.clone(),
             ));
         }
@@ -371,6 +459,10 @@ impl Daemon {
             self.applied.clear();
             self.extra.clear();
             self.dev = None;
+            #[cfg(unix)]
+            {
+                self.switch = None;
+            }
             e.stop().await;
             if self.firewall {
                 self.apply_firewall(false).await;
@@ -396,10 +488,17 @@ impl Daemon {
     }
 
     async fn start(&mut self) -> Result<Engine> {
-        let io = if self.tun {
-            tun::open(ip_for(self.key.public().as_bytes()), &tun::P2P)?
-        } else {
-            idle_io()
+        let io = match self.adapter {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Adapter::System => tun::open(ip_for(self.key.public().as_bytes()), &tun::P2P)?,
+            #[cfg(unix)]
+            Adapter::External => {
+                let (io, switch) = tun::Switch::new();
+                self.switch = Some(switch);
+                self.asked.clear();
+                io
+            }
+            _ => idle_io(),
         };
         let endpoint = bind(self.key.clone(), self.independent).await?;
         endpoint.address_lookup()?.add(self.lookup.clone());

@@ -17,9 +17,9 @@ use rhai::{AST, Array, CallFnOptions, Dynamic, Engine, EvalAltResult, Map, Scope
 
 pub const HELP: &str = include_str!("../../../docs/CODIGO.md");
 pub const EXAMPLES: [(&str, &str, &str); 3] = [
-    ("Inicial", "Starter", include_str!("../exemplos/inicial.rhai")),
-    ("Painel", "Dashboard", include_str!("../exemplos/painel.rhai")),
-    ("Vivo", "Living theme", include_str!("../exemplos/vivo.rhai")),
+    ("Inicial", "Starter", include_str!("../../app/exemplos/inicial.rhai")),
+    ("Painel", "Dashboard", include_str!("../../app/exemplos/painel.rhai")),
+    ("Vivo", "Living theme", include_str!("../../app/exemplos/vivo.rhai")),
 ];
 
 const BUDGET: Duration = Duration::from_millis(80);

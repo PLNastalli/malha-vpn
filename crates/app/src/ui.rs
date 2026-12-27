@@ -540,10 +540,7 @@ impl Main {
                 Dialog::Leave(t) => { m.leave(&t); None }
                 Dialog::Delete(t) => { m.delete_network(&t); None }
                 Dialog::Kick { network, id } => {
-                    m.edit_policy(&network, |p, _| {
-                        p.allowed.retain(|x| *x != id);
-                        p.banned.push(id);
-                    });
+                    m.owner(|c| c.kick(&network, id));
                     None
                 }
                 Dialog::RadminLeave(n) => Some(RadminRequest::Leave(n)),
@@ -628,10 +625,8 @@ impl Main {
                     let t = tag.clone();
                     items.push((s, true, Box::new(move |this, _, cx| {
                         this.model.update(cx, |m, cx| {
-                            m.edit_policy(&t, |p, members| {
-                                p.closed = !p.closed;
-                                p.allowed = members.iter().map(|m| m.id.clone()).collect();
-                            });
+                            let closed = m.policy(&t).is_some_and(|p| p.closed);
+                            m.owner(|c| c.set_closed(&t, !closed));
                             cx.notify();
                         })
                     })));
@@ -640,10 +635,7 @@ impl Main {
                         let t = tag.clone();
                         items.push((s, true, Box::new(move |this, _, cx| {
                             this.model.update(cx, |m, cx| {
-                                m.edit_policy(&t, |p, _| {
-                                    let back = std::mem::take(&mut p.banned);
-                                    p.allowed.extend(back);
-                                });
+                                m.owner(|c| c.readmit(&t));
                                 cx.notify();
                             })
                         })));

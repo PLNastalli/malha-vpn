@@ -45,6 +45,10 @@ pub enum ToEngine {
     /// `relay` proíbe canais P2P diretos entre os membros.
     Radmin { enabled: bool, relay: bool, identity: Option<String> },
     RadminNet { id: u64, request: RadminRequest },
+    /// Celular: descritor do adaptador aberto pelo sistema, que passa a ser nosso.
+    Tun(Option<i32>),
+    /// Celular: trocou de Wi-Fi para dados, ou voltou da suspensão.
+    NetworkChange,
     /// Servidores próprios em uso.
     Servers(Vec<ServerCfg>),
     /// Pedido a um servidor em uso.
@@ -147,6 +151,8 @@ pub struct State {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ToUi {
+    /// Celular: o sistema precisa abrir o adaptador com estes IPs e devolvê-lo em `Tun`.
+    OpenTun(Vec<(Ipv4Addr, u8)>),
     HubReply { id: u64, reply: Reply },
     State(State),
     Chat { target: ChatTarget, from: String, name: String, text: String },

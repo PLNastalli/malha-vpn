@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 malha-core = { path = "../core" }
+malha-script = { path = "../script" }
 malha-server = { path = "../server" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

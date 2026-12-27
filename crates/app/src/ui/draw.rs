@@ -5,9 +5,10 @@ use malha_core::look::{local_image, parse_hex};
 use rhai::{Array, Dynamic, Map};
 
 use super::*;
+use malha_script::{Action, flag, number, text};
+
 use crate::{
     code,
-    script::{Action, flag, number, text},
 };
 
 const MAX_DEPTH: usize = 24;

@@ -10,9 +10,10 @@ use gpui_component::{
     input::{Editor, EditorState, InputEvent},
 };
 
+use malha_script::{EXAMPLES, HELP};
+
 use crate::{
     model::Model,
-    script::{EXAMPLES, HELP},
     ui::{bar_shadow, button, palette, titlebar, window_options},
 };
 

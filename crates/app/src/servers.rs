@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui::{AppContext as _, Context, Task};
 use malha_core::{
-    config::{Config, SavedServer},
+    config::Config,
     engine,
     hub::{self, NetworkView, Reply, Request, SCHEME, ServerCfg, ServerView, Token},
     ipc::ToEngine,
@@ -51,8 +51,7 @@ pub type Answer = Task<Result<Reply, String>>;
 impl Model {
     pub fn push_servers(&self) {
         self.send(ToEngine::Independent(self.config.independent));
-        let on = self.config.servers.iter().filter(|s| s.enabled).map(|s| s.cfg.clone()).collect();
-        self.send(ToEngine::Servers(on));
+        self.send(ToEngine::Servers(self.config.engine_servers()));
     }
 
     pub fn hub(&self, id: &str) -> Option<&ServerView> {
@@ -128,33 +127,19 @@ impl Model {
 
     /// Guarda um servidor; se já existe, soma os endereços novos.
     pub fn add_server(&mut self, name: &str, cfg: ServerCfg) {
-        match self.config.servers.iter_mut().find(|s| s.cfg.id == cfg.id) {
-            Some(s) => {
-                s.enabled = true;
-                for a in cfg.addrs {
-                    if !s.cfg.addrs.contains(&a) {
-                        s.cfg.addrs.push(a);
-                    }
-                }
-                s.cfg.relay = cfg.relay.or(s.cfg.relay.take());
-                s.cfg.password = cfg.password.or(s.cfg.password.take());
-            }
-            None => self.config.servers.push(SavedServer { name: name.into(), enabled: true, cfg }),
-        }
+        self.config.add_server(name, cfg);
         self.save();
         self.push_servers();
     }
 
     pub fn remove_server(&mut self, id: &str) {
-        self.config.servers.retain(|s| s.cfg.id != id);
+        self.config.remove_server(id);
         self.save();
         self.push_servers();
     }
 
     pub fn toggle_server(&mut self, id: &str) {
-        for s in self.config.servers.iter_mut().filter(|s| s.cfg.id == id) {
-            s.enabled = !s.enabled;
-        }
+        self.config.toggle_server(id);
         self.save();
         self.push_servers();
     }
@@ -271,21 +256,6 @@ fn local_cfg(dir: &std::path::Path) -> Result<ServerCfg> {
     })
 }
 
-/// Endereço de servidor digitado à mão: `identidade@host:porta`.
-pub fn parse_server(text: &str) -> Option<ServerCfg> {
-    let (id, addrs) = text.trim().split_once('@')?;
-    let id: malha_core::EndpointId = id.trim().parse().ok()?;
-    let addrs: Vec<String> =
-        addrs.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
-    (!addrs.is_empty()).then(|| ServerCfg { id: id.to_string(), addrs, ..Default::default() })
-}
-
-/// Identidade do servidor em pedaços, para comparar a olho.
-pub fn fingerprint(id: &str) -> String {
-    let short: Vec<char> = id.chars().take(24).collect();
-    short.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
-}
-
 pub fn is_invite(text: &str) -> bool {
     Token::parse(text).is_ok()
 }
@@ -348,20 +318,4 @@ fn register() -> Result<()> {
 #[cfg(target_os = "macos")]
 fn register() -> Result<()> {
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn typed_server_addresses() {
-        let id = malha_core::secret_key(&"07".repeat(32)).unwrap().public().to_string();
-        let s = parse_server(&format!(" {id}@vpn.exemplo.com, 10.0.0.1:99 ")).unwrap();
-        assert_eq!((s.id.as_str(), s.addrs.len()), (id.as_str(), 2));
-        for bad in ["", "vpn.exemplo.com", "abc@host", &format!("{id}@"), &id] {
-            assert!(parse_server(bad).is_none(), "{bad}");
-        }
-        assert_eq!(fingerprint("abcdef0123").as_str(), "abcd ef01 23");
-    }
 }

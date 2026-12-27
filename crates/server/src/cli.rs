@@ -15,6 +15,8 @@ use malha_core::hub::{
     Hub, InviteSpec, MemberAction, NetworkView, Reply, Request, Role, ServerCfg, Settings,
     Token, UserAction,
 };
+use malha_core::profile::{parse_duration, parse_subnet};
+
 use crate::{Data, Server, service};
 
 /// Servidor da Malha VPN: redes, membros, convites e relay na sua máquina.
@@ -166,18 +168,6 @@ enum Convite {
     Listar { rede: String },
     /// Sem o convite, revoga todos da rede.
     Revogar { rede: String, convite: Option<String> },
-}
-
-/// `30m`, `12h` ou `7d` em segundos.
-pub fn duration(s: &str) -> Result<u64> {
-    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).context("use 30m, 12h ou 7d")?);
-    let mult = match unit { "m" => 60, "h" => 3600, "d" => 86400, _ => bail!("use 30m, 12h ou 7d") };
-    n.parse::<u64>()?.checked_mul(mult).filter(|v| *v > 0).context("validade inválida")
-}
-
-fn subnet(s: &str) -> Result<(Ipv4Addr, u8)> {
-    let (ip, p) = s.split_once('/').context("use o formato 10.50.0.0/24")?;
-    Ok((ip.parse()?, p.parse()?))
 }
 
 fn read_password() -> Result<Option<String>> {
@@ -369,7 +359,7 @@ async fn network(c: &Client, r: Rede) -> Result<Reply> {
     match r {
         Rede::Listar => c.ask(Request::Networks).await,
         Rede::Criar { nome, descricao, faixa } => {
-            let subnet = faixa.as_deref().map(subnet).transpose()?;
+            let subnet = faixa.as_deref().map(parse_subnet).transpose()?;
             c.ask(Request::Create { name: nome, description: descricao, subnet }).await
         }
         Rede::Excluir { rede } => c.ask(Request::Delete { network: c.network(&rede).await? }).await,
@@ -398,7 +388,7 @@ async fn invite(c: &Client, i: Convite) -> Result<Reply> {
     match i {
         Convite::Criar { rede, validade, usos, senha, aprovar, papel } => {
             let spec = InviteSpec {
-                ttl: validade.as_deref().map(duration).transpose()?,
+                ttl: validade.as_deref().map(parse_duration).transpose()?,
                 max_uses: usos,
                 password: if senha { read_password()? } else { None },
                 approval: aprovar,
