@@ -185,16 +185,21 @@ fn a_phone_joins_by_invite_and_talks_to_a_desktop() {
     talk(mine, theirs, &mut from_net);
 
     // Outra rede com a VPN no ar: o sistema troca o adaptador e tudo continua.
-    let (_, link) = invite("Jogos");
+    let (jogos, link) = invite("Jogos");
     c.ask(json!({ "redeem": { "link": link, "password": null } })).unwrap();
     c.until("adaptador com três IPs", |c| c.tun.as_ref().is_some_and(|t| t.as_array().unwrap().len() == 3));
     c.open_tun("cel1");
-    c.until("segunda rede conectada", |c| {
+    // A lista vem na ordem dos ids, que são sorteados: a rede nova pode ser a primeira.
+    c.until("as duas redes conectadas", |c| {
         sync();
-        c.view["networks"].as_array().unwrap().len() == 2 && c.view["networks"][1]["members"][0]["link"] == "direct"
+        let n = c.view["networks"].as_array().unwrap();
+        n.len() == 2 && n.iter().all(|n| n["members"][0]["link"] == "direct")
     });
-    let second: Ipv4Addr = c.view["networks"][1]["ip"].as_str().unwrap().parse().unwrap();
-    let other = hub.view().snapshot.networks[1].ip;
+    // Enquanto o adaptador antigo não fecha, o sistema ainda pode mandar pacotes por ele.
+    c.until("adaptador antigo fechado", |_| !std::path::Path::new("/sys/class/net/cel0").exists());
+    let other = hub.view().snapshot.networks.iter().find(|n| n.id == jogos).unwrap().ip;
+    let second: Ipv4Addr = c.view["networks"].as_array().unwrap().iter()
+        .map(|n| n["ip"].as_str().unwrap().parse().unwrap()).find(|ip| *ip != mine).unwrap();
     talk(second, other, &mut from_net);
     talk(mine, theirs, &mut from_net);
     c.ask(json!({ "network_change": null })).unwrap();
@@ -213,7 +218,12 @@ fn a_phone_joins_by_invite_and_talks_to_a_desktop() {
     assert_eq!(c.view["id"], id);
     c.until("adaptador pedido de novo", |c| c.tun.as_ref().is_some_and(|t| t.as_array().unwrap().len() == 3));
     c.open_tun("cel2");
-    c.until("reconexão", |c| { sync(); c.view["networks"][0]["members"][0]["link"] == "direct" });
+    c.until("reconexão", |c| {
+        sync();
+        let n = c.view["networks"].as_array().unwrap();
+        n.iter().all(|n| n["members"][0]["link"] == "direct")
+            && !std::path::Path::new("/sys/class/net/cel1").exists()
+    });
     talk(mine, theirs, &mut from_net);
 
     ask(Request::Member { network: casa, id: id.as_str().unwrap().into(), action: MemberAction::Ban });
