@@ -40,12 +40,12 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - name: Compilar
-        run: cargo build --release --locked -p malha
+        run: cargo build --release --locked -p malha -p malha-server
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with: { name: bin-linux, path: target/release/malha, retention-days: 3 }
       - name: Testes
-        run: cargo test --release --locked -p malha-core -p openrad --lib --tests
+        run: cargo test --release --locked -p malha-core -p openrad -p malha-server --lib --tests
       - name: Adaptador de rede real
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
@@ -73,14 +73,27 @@ jobs:
             [ $ok = 1 ]
             if ip link show malha0 2>/dev/null; then echo 'o motor continuou ligado'; exit 1; fi
           done
+      - name: Servidor como serviço no Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo ./target/release/malha servidor servico instalar; sleep 3
+          S="sudo malha-server servidor --dados /var/lib/malha-server"
+          $S saude; $S rede criar Teste
+          sudo systemctl kill -s KILL malha-server; sleep 6
+          $S rede listar | grep Teste   # voltou sozinho, com os dados
+          systemctl show malha-server -p User,NoNewPrivileges,NRestarts
+          sudo ./target/release/malha servidor servico remover
+          ! systemctl is-active malha-server
       - name: Empacotar
         run: |
           d="malha-${{ matrix.name }}"; mkdir -p "dist/$d"; cp LICENSE "dist/$d/"; cp crates/openrad/LICENSE "dist/$d/LICENSE-OpenRad"
           case "$RUNNER_OS" in
-            Linux) cp target/release/malha packaging/linux/* "dist/$d/"; chmod +x "dist/$d/instalar.sh"
+            Linux) cp target/release/malha target/release/malha-server packaging/linux/* "dist/$d/"; chmod +x "dist/$d/instalar.sh"
                    tar -C dist -czf "dist/$d.tar.gz" "$d" ;;
-            macOS) cp target/release/malha "dist/$d/"; tar -C dist -czf "dist/$d.tar.gz" "$d" ;;
-            Windows) cp target/release/malha.exe "dist/$d/"; (cd dist && 7z a "$d.zip" "$d") ;;
+            macOS) a="dist/$d/Malha VPN.app/Contents"; mkdir -p "$a/MacOS"; cp packaging/macos/Info.plist "$a/"
+                   cp target/release/malha "$a/MacOS/"; cp target/release/malha-server "dist/$d/"
+                   codesign --force --deep -s - "dist/$d/Malha VPN.app"; tar -C dist -czf "dist/$d.tar.gz" "$d" ;;
+            Windows) cp target/release/malha.exe target/release/malha-server.exe "dist/$d/"; (cd dist && 7z a "$d.zip" "$d") ;;
           esac
           rm -r "dist/$d"
       - uses: actions/upload-artifact@v4
@@ -134,3 +147,18 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes --prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+
+  servidor-docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Imagem e saúde do servidor
+        run: |
+          docker compose run --rm malha config --nome Teste --endereco 127.0.0.1
+          docker compose up -d
+          for i in $(seq 30); do docker compose exec -T malha malha-server saude && ok=1 && break; sleep 1; done
+          docker compose logs; [ "$ok" = 1 ]
+          docker compose exec -T malha malha-server rede criar Teste
+          docker compose restart; sleep 3
+          docker compose exec -T malha malha-server rede listar | grep Teste
+          curl -fsS http://127.0.0.1:7880/saude

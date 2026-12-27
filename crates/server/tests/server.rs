@@ -261,3 +261,43 @@ async fn passwords_and_guessing() {
     s.stop().await;
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Servidor atrás de CGNAT: ninguém chega às portas dele, só pelo relay de outro.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_open_ports_uses_a_helper_relay() {
+    let (da, db) = (dir("apoio"), dir("cgnat"));
+    let helper = server(&da).await;
+    let url = helper.info().relay.unwrap();
+    let start = async |open: bool| {
+        let u = url.clone();
+        configure(&da, |s| s.relay_open = open).unwrap();
+        configure(&db, |s| {
+            (s.port, s.relay_port, s.web_port) = (port(), 0, 0);
+            // Endereço que não leva a lugar nenhum.
+            s.addrs = vec!["127.0.0.1:9".into()];
+            s.aux_relay = Some(u);
+        })
+        .unwrap();
+        Server::start(&db).await.unwrap()
+    };
+    helper.stop().await;
+    let hidden = start(true).await;
+    let helper = Server::start(&da).await.unwrap();
+    let (k, mut cfg) = admin_cfg(&db, &hidden);
+    cfg.addrs = vec![format!("127.0.0.1:{}", hidden.port())];
+    let a = node(k, cfg, "ana", true).await;
+    a.online().await;
+    let n = create(&a, "Casa").await;
+    wait("relay de apoio", || hidden.info().relay.as_deref().map(|r| r.trim_end_matches('/')) == Some(&url)).await;
+    let t = invite(&a, &n, InviteSpec::default()).await;
+    assert_eq!(t.addrs, ["127.0.0.1:9"]);
+    redeem(&key(90), &t, "bia", None).await.unwrap();
+    let b = node(key(90), t.server_cfg(), "bia", false).await;
+    b.online().await;
+    assert_eq!(b.hub.view().snapshot.networks.len(), 1);
+    hidden.stop().await;
+    helper.stop().await;
+    for d in [da, db] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

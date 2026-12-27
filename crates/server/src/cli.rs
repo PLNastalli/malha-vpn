@@ -114,6 +114,9 @@ struct Config {
     /// Limite do relay por membro, em KB/s; 0 não limita.
     #[arg(long)]
     limite_relay: Option<u32>,
+    /// O relay atende qualquer um, para apoiar outro servidor sem porta aberta.
+    #[arg(long)]
+    relay_aberto: Option<bool>,
 }
 
 #[derive(Subcommand)]
@@ -302,7 +305,7 @@ async fn config(dir: &Path, c: Config) -> Result<()> {
         macro_rules! set { ($($from:ident => $to:ident),*) => {$( if let Some(v) = c.$from { s.$to = v; } )*} }
         set!(nome => name, descricao => description, publico => public, so_admins_criam => admins_create,
             porta => port, porta_relay => relay_port, porta_web => web_port,
-            max_usuarios => max_users, max_redes => max_networks, limite_relay => relay_kbps);
+            max_usuarios => max_users, max_redes => max_networks, limite_relay => relay_kbps, relay_aberto => relay_open);
         if !c.endereco.is_empty() { s.addrs = c.endereco; }
         if c.relay_url.is_some() { s.relay = c.relay_url; }
         if c.web_url.is_some() { s.web = c.web_url; }

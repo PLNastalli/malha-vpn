@@ -132,6 +132,8 @@ struct Shared {
     ep: Endpoint,
     state: Mutex<State>,
     live: Mutex<HashMap<String, Live>>,
+    /// Como este processo alcança o próprio relay; não serve para os outros.
+    own_relay: String,
     /// Sobe a cada mudança; acorda quem acompanha.
     revision: watch::Sender<u64>,
     restart: watch::Sender<bool>,
@@ -157,8 +159,11 @@ struct Members(Arc<Shared>);
 impl AccessControl for Members {
     async fn on_connect(&self, r: &ClientRequest) -> Access {
         let id = r.endpoint_id().to_string();
-        let own = r.endpoint_id() == self.0.ep.id();
-        if own || self.0.state.lock().unwrap().users.get(&id).is_some_and(|u| !u.banned) {
+        let ok = r.endpoint_id() == self.0.ep.id() || {
+            let s = self.0.state.lock().unwrap();
+            s.users.get(&id).map_or(s.settings.relay_open, |u| !u.banned)
+        };
+        if ok {
             self.0.relay_clients.fetch_add(1, Relaxed);
             Access::Allow
         } else {
@@ -209,6 +214,7 @@ impl Server {
             ep,
             state: Mutex::new(state),
             live: Default::default(),
+            own_relay: format!("http://127.0.0.1:{}", set.relay_port),
             revision: watch::Sender::new(0),
             restart: watch::Sender::new(false),
             limits: Default::default(),
@@ -276,6 +282,12 @@ impl Server {
 }
 
 impl Shared {
+    /// O relay de apoio em uso, se houver.
+    fn helper(&self) -> Option<String> {
+        self.ep.addr().relay_urls().map(|r| r.to_string())
+            .find(|r| r.trim_end_matches('/') != self.own_relay)
+    }
+
     fn info(&self) -> ServerInfo {
         let set = self.state.lock().unwrap().settings.clone();
         let mut addrs = set.addrs.clone();
@@ -286,7 +298,7 @@ impl Shared {
             addrs = all.iter().take(4).map(|a| a.to_string()).collect();
         }
         let host = |a: &String| a.rsplit_once(':').map(|x| x.0.to_string());
-        let relay = set.relay.clone().or_else(|| {
+        let relay = set.relay.clone().or_else(|| self.helper()).or_else(|| {
             let h = addrs.first().and_then(host).filter(|_| set.relay_port != 0)?;
             Some(format!("http://{h}:{}", set.relay_port))
         });
@@ -752,8 +764,7 @@ async fn handle(
                     .map_err(|_| anyhow!("convite inválido"))?,
                 addrs: info.addrs.into_iter().take(4).collect(),
                 // Com relay de apoio, é por ele que se chega; sem, pelo do próprio servidor.
-                relay: s.ep.addr().relay_urls().map(|r| r.to_string())
-                    .find(|r| !r.starts_with("http://127.0.0.1")).or(info.relay),
+                relay: s.helper().or(info.relay),
             };
             Reply::Invite { id, token: t.encode() }
         }

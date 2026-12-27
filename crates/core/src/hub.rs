@@ -205,6 +205,8 @@ pub struct Settings {
     pub max_networks: u32,
     /// Limite por membro no relay, em KB/s; 0 não limita. Vale ao reiniciar.
     pub relay_kbps: u32,
+    /// O relay atende qualquer dispositivo, para servir de apoio a outros servidores.
+    pub relay_open: bool,
     /// Portas: servidor (UDP), relay e página de convites (TCP). Zero desliga
     /// as duas últimas. Valem ao reiniciar.
     pub port: u16,
@@ -228,6 +230,7 @@ impl Default for Settings {
             max_users: 1000,
             max_networks: 200,
             relay_kbps: 0,
+            relay_open: false,
             port: DEFAULT_PORT,
             relay_port: 7879,
             web_port: 7880,

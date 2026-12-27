@@ -622,6 +622,7 @@ impl Servers {
                     max_users: num(11)?,
                     max_networks: num(12)?,
                     relay_kbps: num(13)?,
+                    relay_open: yes(14),
                 })))
             })(),
         };
@@ -660,6 +661,7 @@ impl Servers {
                     (t("Máximo de usuários", "Max users"), Field::Text(s.max_users.to_string())),
                     (t("Máximo de redes", "Max networks"), Field::Text(s.max_networks.to_string())),
                     (t("Relay por membro (KB/s)", "Relay per member (KB/s)"), Field::Text(s.relay_kbps.to_string())),
+                    (t("Relay aberto a todos", "Relay open to everyone"), Field::Choice(yes(), !s.relay_open as usize)),
                 ];
                 let title = t("Configurações do servidor", "Server settings").into();
                 let text = t(

@@ -1530,6 +1530,7 @@ impl Main {
         let labels = [
             m.t("Criar rede", "Create network"),
             m.t("Conectar à rede", "Join network"),
+            m.t("Usar convite", "Use invite"),
         ];
         let radmin = m.state.radmin.clone();
         let mut views: Vec<NetView> = networks.iter().map(|n| self.p2p_view(n, cx)).collect();
@@ -1555,6 +1556,11 @@ impl Main {
                     ))
                     .child(button("start-join", labels[1], false, p).py(px(7.)).on_click(
                         cx.listener(|this, _, w, cx| this.open_dialog(Dialog::Join, w, cx)),
+                    ))
+                    .child(button("start-invite", labels[2], false, p).py(px(7.)).on_click(
+                        cx.listener(|this, _, w, cx| {
+                            open_servers(Some(Page::Invite(String::new())))(this, w, cx)
+                        }),
                     )),
             )
         });
