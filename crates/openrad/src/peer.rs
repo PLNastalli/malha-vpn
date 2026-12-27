@@ -1355,15 +1355,30 @@ mod connection_tests {
     #[test]
     fn four_tcp_lanes_bypass_three_stalled_candidates_before_relay_discovery() {
         let (coord, mut remote) = coordinator();
-        let stalled: Vec<_> = (0..3).map(|_| stalled_listener()).collect();
+        let mut stalled = vec![];
+        let mut entered = vec![];
+        let mut losers = vec![];
+        for _ in 0..3 {
+            let (address, receiver, loser) = stalled_listener();
+            stalled.push(address);
+            entered.push(receiver);
+            losers.push(loser);
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoints: Vec<_> = stalled
-            .iter()
-            .map(|(address, _, _)| *address)
+            .into_iter()
             .chain([listener.local_addr().unwrap()])
             .collect();
         candidates(&mut remote, &endpoints);
-        let server = responder(listener, TransportPath::DirectTcp);
+        // Só responde depois que as três travadas entraram: se vencesse antes, elas
+        // seriam canceladas sem enviar o preâmbulo.
+        let server = thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            for receiver in entered {
+                receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
+            respond(socket, TransportPath::DirectTcp);
+        });
         let mut report = TransportReport::default();
         let started = Instant::now();
         let channel = PeerChannel::negotiate(
@@ -1384,8 +1399,7 @@ mod connection_tests {
         );
         assert_eq!(channel.transport.path, Some(TransportPath::DirectTcp));
         exchange(channel);
-        for (_, entered, loser) in stalled {
-            entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        for loser in losers {
             loser.join().unwrap();
         }
         server.join().unwrap();

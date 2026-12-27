@@ -6,9 +6,12 @@ pub mod discovery;
 pub mod engine;
 pub mod frag;
 pub mod ipc;
+pub mod look;
 pub mod net;
 pub mod policy;
+pub mod queue;
 pub mod radmin;
+pub mod shield;
 pub mod tun;
 
 pub use iroh::SecretKey;

@@ -1,7 +1,7 @@
 //! Motor da VPN: mantém as conexões entre membros e roteia pacotes.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::Ipv4Addr,
     sync::{
         Arc, Mutex, RwLock,
@@ -14,7 +14,9 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey,
-    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets},
+    endpoint::{
+        Connection, QuicTransportConfig, RecvStream, SendDatagramError, SendStream, presets,
+    },
 };
 use mainline::async_dht::AsyncDht;
 use serde::{Deserialize, Serialize};
@@ -29,12 +31,15 @@ use crate::{
     ipc::{ChatTarget, Link, PeerView, ToUi},
     net::{self, NetSecret},
     policy::{self, Policy, Signed},
+    queue::Queue,
     tun::PacketIo,
 };
 
 const ALPN: &[u8] = b"malha/1";
 const MAX_CTL: usize = 256 * 1024;
 const MAX_CANDIDATES: usize = 512;
+/// Buscas simultâneas na DHT.
+const MAX_SEARCHES: usize = 8;
 const MAX_TEXT: usize = 4000;
 const MAX_NAME: usize = 64;
 
@@ -57,6 +62,7 @@ struct Peer {
     conn: Connection,
     dialer: bool,
     ctl: mpsc::Sender<Ctl>,
+    queue: Queue,
     info: Mutex<PeerInfo>,
     next_id: AtomicU16,
     rx: AtomicU64,
@@ -70,14 +76,22 @@ struct PeerInfo {
 }
 
 impl Peer {
-    fn send_packet(&self, p: &[u8]) {
-        let Some(max) = self.conn.max_datagram_size() else { return };
-        for d in frag::split(p, self.next_id.fetch_add(1, Relaxed), max) {
-            if self.conn.send_datagram(d).is_err() {
-                return;
+    /// Tira da fila no ritmo que a conexão aceita. Só um pouco fica no QUIC, que
+    /// não sabe distinguir um jogo de um download.
+    async fn pump(&self) -> Result<()> {
+        loop {
+            let p = self.queue.pop().await;
+            let Some(max) = self.conn.max_datagram_size() else { continue };
+            for d in frag::split(&p, self.next_id.fetch_add(1, Relaxed), max) {
+                match self.conn.send_datagram_wait(d).await {
+                    Ok(()) => {}
+                    // O limite pode encolher no meio, ao trocar de caminho.
+                    Err(SendDatagramError::TooLarge) => break,
+                    Err(e) => return Err(e.into()),
+                }
             }
+            self.tx.fetch_add(p.len() as u64, Relaxed);
         }
-        self.tx.fetch_add(p.len() as u64, Relaxed);
     }
 
     fn shared(&self) -> Vec<String> {
@@ -141,8 +155,11 @@ fn transport() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
         .max_idle_timeout(Some(Duration::from_secs(20).try_into().expect("prazo válido")))
+        // O padrão (Cubic) toma qualquer perda por rede cheia e quase para no Wi-Fi.
+        .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
         .datagram_receive_buffer_size(Some(4 << 20))
-        .datagram_send_buffer_size(1 << 20)
+        // Curto de propósito: quem espera, espera na nossa fila, que separa os fluxos.
+        .datagram_send_buffer_size(16 << 10)
         .build()
 }
 
@@ -301,9 +318,16 @@ impl Engine {
 impl Shared {
     fn add_candidate(&self, id: EndpointId) {
         let mut c = self.candidates.lock().unwrap();
-        if id != self.me && c.len() < MAX_CANDIDATES {
-            c.entry(id).or_default();
+        if id == self.me || c.contains_key(&id) {
+            return;
         }
+        // Lista cheia: sai quem mais falhou, para um membro não a entupir com ids falsos.
+        if c.len() >= MAX_CANDIDATES {
+            let worst = c.iter().filter(|c| c.1.fails > 0 && !c.1.dialing).max_by_key(|c| c.1.fails);
+            let Some(worst) = worst.map(|c| *c.0) else { return };
+            c.remove(&worst);
+        }
+        c.insert(id, Candidate::default());
     }
 
     fn proofs(&self, session: &[u8; 32], dialer: bool, only: Option<&[String]>) -> Vec<String> {
@@ -533,6 +557,7 @@ async fn run_peer(
         conn: conn.clone(),
         dialer,
         ctl,
+        queue: Queue::default(),
         info: Mutex::new(info),
         next_id: AtomicU16::new(0),
         rx: AtomicU64::new(0),
@@ -566,6 +591,7 @@ async fn run_peer(
         r = writer => r,
         r = reader => r,
         r = inbound(s, &peer) => r,
+        r = peer.pump() => r,
     };
     conn.close(0u32.into(), b"fim");
     s.unregister(&peer);
@@ -659,9 +685,9 @@ async fn outbound(s: Arc<Shared>, mut from_os: mpsc::Receiver<Bytes>) {
         }
         let routes = s.routes.read().unwrap();
         if net::is_flood(dst) {
-            routes.values().for_each(|p| p.send_packet(&packet));
+            routes.values().for_each(|p| p.queue.push(packet.clone()));
         } else if let Some(p) = routes.get(&dst) {
-            p.send_packet(&packet);
+            p.queue.push(packet.clone());
         }
     }
 }
@@ -707,32 +733,43 @@ async fn dial_loop(s: Arc<Shared>) {
 
 async fn discover_loop(s: Arc<Shared>, dht: AsyncDht) {
     let mut last: HashMap<String, Instant> = HashMap::new();
+    let mut running = JoinSet::new();
+    let active = Arc::new(Mutex::new(HashSet::new()));
     loop {
         let nets: Vec<(String, NetSecret)> =
             s.nets.read().unwrap().iter().map(|n| (n.tag.clone(), n.secret.clone())).collect();
+        last.retain(|t, _| nets.iter().any(|n| n.0 == *t));
+        // Todas ao mesmo tempo: uma rede difícil de achar não atrasa as outras.
         for (tag, secret) in nets {
             let connected: Vec<EndpointId> = s.peers.read().unwrap().values()
                 .filter(|p| p.shared().contains(&tag)).map(|p| p.id).collect();
             // Sozinho na rede procura sempre; acompanhado, só mantém o registro vivo.
             let every = Duration::from_secs(if connected.is_empty() { 20 } else { 300 });
-            if last.get(&tag).is_some_and(|t| t.elapsed() < every) {
+            let busy = running.len() >= MAX_SEARCHES || active.lock().unwrap().contains(&tag);
+            if busy || last.get(&tag).is_some_and(|t| t.elapsed() < every) {
                 continue;
             }
-            let sync = discovery::sync(&dht, &secret, s.me, &connected);
-            match timeout(Duration::from_secs(30), sync).await {
-                Ok(Ok(ids)) => {
-                    tracing::info!("DHT: {} membro(s) em {tag}", ids.len());
-                    ids.into_iter().for_each(|id| s.add_candidate(id));
-                    s.wake.notify_waiters();
+            last.insert(tag.clone(), Instant::now());
+            active.lock().unwrap().insert(tag.clone());
+            let (s, dht, active) = (s.clone(), dht.clone(), active.clone());
+            running.spawn(async move {
+                let sync = discovery::sync(&dht, &secret, s.me, &connected);
+                match timeout(Duration::from_secs(30), sync).await {
+                    Ok(Ok(ids)) => {
+                        tracing::info!("DHT: {} membro(s) em {tag}", ids.len());
+                        ids.into_iter().for_each(|id| s.add_candidate(id));
+                        s.wake.notify_waiters();
+                    }
+                    Ok(Err(e)) => tracing::warn!("{e:#}"),
+                    Err(_) => tracing::warn!("a DHT não respondeu"),
                 }
-                Ok(Err(e)) => tracing::warn!("{e:#}"),
-                Err(_) => tracing::warn!("a DHT não respondeu"),
-            }
-            last.insert(tag, Instant::now());
+                active.lock().unwrap().remove(&tag);
+            });
         }
         tokio::select! {
             _ = s.wake.notified() => sleep(Duration::from_secs(1)).await,
             _ = sleep(Duration::from_secs(5)) => {}
         }
+        while running.try_join_next().is_some() {}
     }
 }

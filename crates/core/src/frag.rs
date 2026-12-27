@@ -11,6 +11,8 @@ const WHOLE: u8 = 0;
 const PART: u8 = 1;
 const HEADER: usize = 5;
 const MAX_PENDING: usize = 256;
+/// Um pacote cabe em poucos pedaços; mais que isso é tentativa de gastar memória.
+const MAX_PARTS: usize = 16;
 const TTL: Duration = Duration::from_secs(3);
 
 pub fn split(packet: &[u8], id: u16, max: usize) -> Vec<Bytes> {
@@ -24,9 +26,10 @@ pub fn split(packet: &[u8], id: u16, max: usize) -> Vec<Bytes> {
         return vec![];
     }
     let chunks: Vec<_> = packet.chunks(max - HEADER).collect();
-    let Ok(count) = u8::try_from(chunks.len()) else {
+    if chunks.len() > MAX_PARTS {
         return vec![];
-    };
+    }
+    let count = chunks.len() as u8;
     chunks
         .iter()
         .enumerate()
@@ -59,7 +62,7 @@ impl Reassembler {
             PART if d.len() > HEADER => {
                 let id = u16::from_be_bytes([d[1], d[2]]);
                 let (idx, count) = (d[3] as usize, d[4] as usize);
-                if idx >= count {
+                if idx >= count || count > MAX_PARTS {
                     return None;
                 }
                 if self.pending.len() >= MAX_PENDING {

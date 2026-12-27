@@ -5,7 +5,7 @@ use std::{fs, io::Write, path::PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::policy::Signed;
+use crate::{look::Look, policy::Signed};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Member {
@@ -33,15 +33,28 @@ pub struct Config {
     pub name: String,
     pub power: bool,
     pub networks: Vec<Network>,
+    /// Tema de versões antigas; só serve para migrar.
+    #[serde(skip_serializing)]
     pub light: bool,
+    #[serde(deserialize_with = "look_or_default")]
+    pub look: Look,
     pub english: bool,
     pub firewall: bool,
+    pub shield: bool,
+    /// Usa a interface descrita em `interface.rhai`.
+    pub script: bool,
     pub notifications: bool,
     /// Modo Radmin: desligado até a primeira rede desse tipo.
     pub radmin: bool,
     /// Só relay nas redes Radmin; o normal é P2P direto quando dá.
     pub radmin_relay: bool,
     pub radmin_identity: Option<String>,
+}
+
+/// Um tema estragado não pode impedir a abertura: a chave do dispositivo está aqui.
+fn look_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Look, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 impl Default for Config {
@@ -57,8 +70,11 @@ impl Default for Config {
             power: true,
             networks: vec![],
             light: false,
+            look: Look::default(),
             english: false,
             firewall: false,
+            shield: false,
+            script: false,
             notifications: true,
             radmin: false,
             radmin_relay: false,
@@ -80,8 +96,15 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = Self::dir()?.join("config.json");
         match fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b)
-                .with_context(|| format!("configuração inválida em {}", path.display())),
+            Ok(b) => {
+                let mut c: Self = serde_json::from_slice(&b)
+                    .with_context(|| format!("configuração inválida em {}", path.display()))?;
+                if std::mem::take(&mut c.light) {
+                    c.look.preset(1);
+                }
+                c.look.clamp();
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let c = Self::default();
                 c.save()?;

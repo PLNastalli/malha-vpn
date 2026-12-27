@@ -13,7 +13,11 @@ use malha_core::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::bridge::{self, Event};
+use crate::{
+    bridge::{self, Event},
+    live::Live,
+    script::Script,
+};
 
 pub struct Message {
     pub mine: bool,
@@ -32,6 +36,9 @@ pub struct Model {
     pub unread: HashSet<ChatTarget>,
     /// Conversa visível na janela de chat ativa.
     pub viewing: Option<ChatTarget>,
+    pub script: Script,
+    pub script_error: Option<String>,
+    pub live: Live,
     engine: Option<mpsc::UnboundedSender<ToEngine>>,
     next_request: u64,
     requests: HashMap<u64, oneshot::Sender<Result<(), String>>>,
@@ -51,11 +58,18 @@ impl Model {
             chats: HashMap::new(),
             unread: HashSet::new(),
             viewing: None,
+            script: Script::default(),
+            script_error: None,
+            live: Live::default(),
             engine: None,
             next_request: 1,
             requests: HashMap::new(),
             config,
         };
+        if m.script_on() {
+            m.script.reload();
+        }
+        Self::start_live(cx);
         if m.config.power {
             m.start_engine(cx);
         }
@@ -104,6 +118,7 @@ impl Model {
                 self.send(ToEngine::Name(self.config.name.clone()));
                 self.push_networks();
                 self.push_radmin();
+                self.send(ToEngine::Shield(self.config.shield));
                 self.send(ToEngine::Firewall(self.config.firewall));
                 self.send(ToEngine::Power(self.config.power));
             }
@@ -123,9 +138,10 @@ impl Model {
                     self.starting = false;
                 }
                 self.error = s.error.clone();
-                self.state = s;
+                let before = std::mem::replace(&mut self.state, s);
                 self.apply_policies();
                 self.remember_members();
+                self.emit_changes(&before, cx);
             }
             Event::Msg(ToUi::RadminIdentity(identity)) => {
                 self.config.radmin_identity = Some(identity);
@@ -151,6 +167,9 @@ impl Model {
                         });
                     }
                 }
+                let data = [("nome", &name), ("texto", &text)];
+                let data = data.map(|(k, v)| (k.into(), v.clone().into())).into_iter().collect();
+                self.emit("mensagem", data, cx);
                 self.add_message(target, Message { mine: false, name, text });
             }
         }
@@ -223,6 +242,12 @@ impl Model {
         self.send(ToEngine::Name(name.clone()));
         self.config.name = name;
         self.save();
+    }
+
+    pub fn set_shield(&mut self, on: bool) {
+        self.config.shield = on;
+        self.save();
+        self.send(ToEngine::Shield(on));
     }
 
     pub fn set_firewall(&mut self, on: bool) {

@@ -35,7 +35,7 @@ jobs:
             clang lld cmake pkg-config libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libssl-dev libzstd-dev libvulkan-dev \
-            mesa-vulkan-drivers xvfb x11-apps x11-utils imagemagick dbus-x11 fonts-dejavu-core
+            mesa-vulkan-drivers xvfb dbus-x11 fonts-dejavu-core
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
@@ -54,19 +54,6 @@ jobs:
             sudo -E env "PATH=$PATH" cargo test --release --locked -p malha-core --test adapter -- --ignored
             sudo chown -R "$(id -u)" target
           fi
-      - name: Interface no Linux
-        if: runner.os == 'Linux'
-        run: |
-          export MALHA_LOG=info,gpui=debug,gpui_linux=debug,gpui_wgpu=debug RUST_LOG=info MALHA_NO_TUN=1 MALHA_DIR="$RUNNER_TEMP/perfil"
-          xvfb-run -a -s "-screen 0 800x600x24" dbus-launch --exit-with-session bash -c '
-            ./target/release/malha > malha.log 2>&1 & pid=$!
-            sleep 25; xwininfo -root -tree
-            # A janela tem 32 bits por pixel; a captura da raiz (24) nao a enxerga.
-            w=$(xwininfo -root -tree | grep "Malha VPN" | grep -o "0x[0-9a-f]*" | head -1)
-            import -window "$w" tela-linux.png; mogrify -alpha off tela-linux.png
-            n=$(identify -format %k tela-linux.png); echo "cores: $n"
-            kill -0 $pid; r=$?; cat malha.log; kill $pid
-            [ $r = 0 ] && [ "$n" -gt 50 ] || { echo "a janela nao apareceu"; exit 1; }'
       - name: Elevação no Linux
         if: runner.os == 'Linux'
         run: |
@@ -86,9 +73,6 @@ jobs:
             [ $ok = 1 ]
             if ip link show malha0 2>/dev/null; then echo 'o motor continuou ligado'; exit 1; fi
           done
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux' && !cancelled()
-        with: { name: tela-linux, path: tela-*.png, if-no-files-found: ignore }
       - name: Empacotar
         run: |
           d="malha-${{ matrix.name }}"; mkdir -p "dist/$d"; cp LICENSE "dist/$d/"; cp crates/openrad/LICENSE "dist/$d/LICENSE-OpenRad"
@@ -102,16 +86,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: "malha-${{ matrix.name }}", path: dist/* }
 
+  interface:
+    # O Mesa 23.2 do Ubuntu 22.04, onde compilamos, deixa a janela preta ao desenhar
+    # por software; o teste usa o pacote pronto num sistema com Mesa mais novo.
+    if: ${{ !cancelled() }}
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: malha-linux-x86_64 }
+      - name: Dependências
+        run: |
+          tar -xzf malha-linux-x86_64.tar.gz
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1 libxkbcommon-x11-0 libx11-xcb1 \
+            mesa-vulkan-drivers xvfb xauth x11-utils imagemagick dbus-x11 fonts-dejavu-core
+      - name: Interface no Linux
+        run: |
+          export MALHA_LOG=info,gpui=debug,gpui_linux=debug,gpui_wgpu=debug RUST_LOG=info MALHA_NO_TUN=1 MALHA_DIR="$RUNNER_TEMP/perfil"
+          xvfb-run -a -s "-screen 0 800x600x24" dbus-launch --exit-with-session bash -c '
+            ./malha-linux-x86_64/malha > malha.log 2>&1 & pid=$!
+            sleep 25; xwininfo -root -tree
+            # A janela tem 32 bits por pixel; a captura da raiz (24) nao a enxerga.
+            w=$(xwininfo -root -tree | grep "Malha VPN" | grep -o "0x[0-9a-f]*" | head -1)
+            import -window "$w" tela-linux.png; mogrify -alpha off tela-linux.png
+            n=$(identify -format %k tela-linux.png); echo "cores: $n"
+            kill -0 $pid; r=$?; cat malha.log; kill $pid
+            [ $r = 0 ] && [ "$n" -gt 50 ] || { echo "a janela nao apareceu"; exit 1; }'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: tela-linux, path: tela-*.png, if-no-files-found: ignore }
+
   release:
     # Publica o que ficou pronto mesmo se faltar máquina para um dos sistemas.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
-    needs: build
+    needs: [build, interface]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with: { pattern: malha-*, path: dist, merge-multiple: true }
+      - name: Sem o pacote do Linux se a janela não apareceu
+        if: ${{ needs.interface.result != 'success' }}
+        run: rm -f dist/malha-linux-*
       - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes --prerelease
         env:
           GH_TOKEN: ${{ github.token }}

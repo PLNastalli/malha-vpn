@@ -17,6 +17,12 @@ O programa pede permissão de administrador para criar o adaptador de rede.
 - **Rede > Criar rede** e **Rede > Conectar à rede** usam o mesmo nome e senha.
 - Quem cria uma rede é o **dono** (★): pode expulsar, impedir novos membros e excluir a rede.
 - Clique com o botão direito numa rede ou num membro para ver as ações.
+- **Sistema > Personalizar** muda temas, todas as cores, fonte, tamanhos, transparência, imagem
+  de fundo, título e o que aparece na janela. **Copiar tema** e **Colar tema** servem para compartilhar.
+- **Código**: em Sistema > Código, um script [Rhai](docs/CODIGO.md) redesenha a janela inteira, muda o
+  tema sozinho e reage a eventos. Roda isolado: sem arquivos, sem rede e sem ver chaves ou senhas.
+- **Escudo** (Configurações): os membros só conseguem responder ao que este computador começou.
+- Download não atrasa jogo: cada programa tem a sua fila de envio.
 - No Windows, para hospedar jogos ou compartilhar pastas, ative
   **Configurações > Permitir todos os aplicativos no firewall**.
 

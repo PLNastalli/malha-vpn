@@ -6,7 +6,10 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
-use crate::net::PREFIX;
+use crate::{
+    net::PREFIX,
+    shield::{self, Shield},
+};
 
 /// Um adaptador por modo de rede.
 pub struct Spec {
@@ -36,14 +39,18 @@ pub fn open(ip: Ipv4Addr, spec: &Spec) -> Result<PacketIo> {
     let dev = Arc::new(b.build_async().context("não foi possível criar o adaptador virtual")?);
     let (in_tx, from_os) = mpsc::channel(1024);
     let (to_os, mut out_rx) = mpsc::channel::<Bytes>(1024);
-    let reader = dev.clone();
+    let guard = Arc::new(Shield::default());
+    let (reader, watch) = (dev.clone(), guard.clone());
     tokio::spawn(async move {
         let mut buf = vec![0; 65536];
         loop {
             tokio::select! {
                 _ = in_tx.closed() => break,
                 r = reader.recv(&mut buf) => match r {
-                    Ok(n) => { let _ = in_tx.try_send(Bytes::copy_from_slice(&buf[..n])); }
+                    Ok(n) => {
+                        watch.sent(&buf[..n]);
+                        let _ = in_tx.try_send(Bytes::copy_from_slice(&buf[..n]));
+                    }
                     Err(e) => { tracing::error!("leitura do adaptador: {e}"); break; }
                 }
             }
@@ -51,6 +58,9 @@ pub fn open(ip: Ipv4Addr, spec: &Spec) -> Result<PacketIo> {
     });
     tokio::spawn(async move {
         while let Some(p) = out_rx.recv().await {
+            if shield::enabled() && !guard.allows(&p) {
+                continue;
+            }
             if let Err(e) = dev.send(&p).await {
                 tracing::debug!("escrita no adaptador: {e}");
             }
