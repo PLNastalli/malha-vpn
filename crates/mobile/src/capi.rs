@@ -1,4 +1,4 @@
-//! Interface em C, usada pelo Swift. O cabeçalho é `mobile/ios/Malha/malha.h`.
+//! Interface em C, usada pelo Swift. O cabeçalho é `mobile/ios/Comum/malha.h`.
 //!
 //! Textos entram e saem em UTF-8 terminado em zero. Os que saem são devolvidos com
 //! `malha_free`.
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{Session, qr, scan};
+use crate::{Session, derive};
 
 /// # Safety
 /// `p` é nulo ou um texto em C válido.
@@ -82,27 +82,28 @@ pub unsafe extern "C" fn malha_stop(s: *mut Session) {
     }
 }
 
-/// QR Code: linhas de `0` e `1` separadas por quebras de linha.
+/// Segredo de uma rede em hexadecimal, para o pedido `add`. Usa 64 MB por meio segundo:
+/// só o aplicativo pode chamar, não a extensão de VPN.
 ///
 /// # Safety
-/// `t` é um texto válido.
+/// Como em `malha_start`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn malha_qr(t: *const c_char) -> *mut c_char {
-    let t = unsafe { text(t) };
-    guard(std::ptr::null_mut(), || give(qr(t).ok().map(|q| q.join("\n"))))
-}
-
-/// Convite numa imagem em tons de cinza, ou nulo.
-///
-/// # Safety
-/// `luma` aponta para `len` bytes legíveis.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn malha_scan(w: usize, h: usize, stride: usize, luma: *const u8, len: usize) -> *mut c_char {
-    if luma.is_null() {
-        return std::ptr::null_mut();
+pub unsafe extern "C" fn malha_derive(
+    name: *const c_char,
+    password: *const c_char,
+    create: bool,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    let (name, password) = unsafe { (text(name), text(password)) };
+    match guard(Err(anyhow::anyhow!("falha interna")), || derive(name, password, create)) {
+        Ok(s) => give(Some(s.to_hex())),
+        Err(e) => {
+            if !error.is_null() {
+                unsafe { *error = give(Some(format!("{e:#}"))) };
+            }
+            std::ptr::null_mut()
+        }
     }
-    let img = unsafe { std::slice::from_raw_parts(luma, len) };
-    guard(std::ptr::null_mut(), || give(scan(w, h, stride, img)))
 }
 
 /// # Safety

@@ -4904,7 +4904,7 @@ dependencies = [
 
 [[package]]
 name = "malha"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4926,7 +4926,7 @@ dependencies = [
 
 [[package]]
 name = "malha-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4952,7 +4952,7 @@ dependencies = [
 
 [[package]]
 name = "malha-mobile"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4971,7 +4971,7 @@ dependencies = [
 
 [[package]]
 name = "malha-script"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "malha-server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",

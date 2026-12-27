@@ -54,6 +54,12 @@ jobs:
             sudo -E env "PATH=$PATH" cargo test --release --locked -p malha-core --test adapter -- --ignored
             sudo chown -R "$(id -u)" target
           fi
+      - name: Núcleo do celular com adaptador real
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --release --locked -p malha-script -p malha-mobile --lib
+          sudo -E env "PATH=$PATH" cargo test --release --locked -p malha-mobile --test phone -- --ignored
+          sudo chown -R "$(id -u)" target
       - name: Elevação no Linux
         if: runner.os == 'Linux'
         run: |
@@ -131,10 +137,98 @@ jobs:
         if: ${{ !cancelled() }}
         with: { name: tela-linux, path: tela-*.png, if-no-files-found: ignore }
 
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      # Sem estes segredos o pacote sai com uma chave de teste, criada na hora.
+      CHAVE: ${{ secrets.MALHA_KEYSTORE_BASE64 }}
+      MALHA_KEYSTORE_PASSWORD: ${{ secrets.MALHA_KEYSTORE_PASSWORD }}
+      MALHA_KEY_ALIAS: ${{ secrets.MALHA_KEY_ALIAS }}
+      MALHA_KEY_PASSWORD: ${{ secrets.MALHA_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          cargo install cargo-ndk --locked --version ^3
+      - uses: Swatinem/rust-cache@v2
+      - name: Núcleo
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" mobile/android/nucleo.sh
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.10.2 }
+      - name: APK e AAB
+        run: |
+          if [ -n "$CHAVE" ]; then
+            echo "$CHAVE" | base64 -d > "$RUNNER_TEMP/malha.jks"
+          else
+            export MALHA_KEYSTORE_PASSWORD=teste-local MALHA_KEY_ALIAS=teste MALHA_KEY_PASSWORD=teste-local
+            keytool -genkeypair -keystore "$RUNNER_TEMP/malha.jks" -storepass teste-local -keypass teste-local \
+              -alias teste -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Malha VPN (teste)"
+          fi
+          export MALHA_KEYSTORE="$RUNNER_TEMP/malha.jks"
+          cd mobile/android && gradle --no-daemon lintRelease assembleRelease bundleRelease
+          mkdir -p ../../dist; cp app/build/outputs/apk/release/app-release.apk ../../dist/malha-android.apk
+          cp app/build/outputs/bundle/release/app-release.aab ../../dist/malha-android.aab
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | tail -1)/apksigner" verify --verbose ../../dist/malha-android.apk | head -5
+          unzip -l ../../dist/malha-android.apk | grep '\.so'
+      - uses: actions/upload-artifact@v4
+        with: { name: malha-android, path: dist/* }
+      - name: Emulador
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Abrir no emulador
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash mobile/android/emulador.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: tela-android, path: tela-android*, if-no-files-found: ignore }
+
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable && brew install xcodegen
+      - uses: Swatinem/rust-cache@v2
+      - name: Núcleo e projeto
+        run: mobile/ios/nucleo.sh
+      - name: Aparelho, sem assinatura
+        run: |
+          cd mobile/ios
+          xcodebuild -project MalhaVPN.xcodeproj -scheme Malha -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO -quiet build
+          mkdir -p Payload ../../dist; cp -R build/Build/Products/Release-iphoneos/Malha.app Payload/
+          zip -qry ../../dist/malha-ios-sem-assinatura.ipa Payload; ls -la ../../dist
+      - uses: actions/upload-artifact@v4
+        with: { name: malha-ios, path: dist/* }
+      - name: Abrir no simulador
+        run: |
+          cd mobile/ios
+          xcodebuild -project MalhaVPN.xcodeproj -scheme Malha -configuration Release -sdk iphonesimulator \
+            -arch arm64 -derivedDataPath build CODE_SIGNING_ALLOWED=NO -quiet build
+          id=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone [^(]*\(([0-9A-F-]{36})' | grep -oE '[0-9A-F-]{36}')
+          xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b
+          xcrun simctl install "$id" build/Build/Products/Release-iphonesimulator/Malha.app
+          xcrun simctl launch "$id" com.malha.vpn; sleep 15
+          xcrun simctl io "$id" screenshot ../../tela-ios.png
+          xcrun simctl spawn "$id" launchctl list | grep com.malha.vpn
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: tela-ios, path: tela-ios.png, if-no-files-found: ignore }
+
   release:
     # Publica o que ficou pronto mesmo se faltar máquina para um dos sistemas.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build, interface]
+    needs: [build, interface, android, ios, servidor-docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write

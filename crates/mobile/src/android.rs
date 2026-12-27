@@ -13,7 +13,7 @@ use jni::{
     sys::{jint, jlong, jstring},
 };
 
-use crate::{Session, qr, scan};
+use crate::{Session, scan};
 
 fn text(env: &mut JNIEnv, s: &JString) -> String {
     env.get_string(s).map(Into::into).unwrap_or_default()
@@ -86,12 +86,6 @@ pub extern "system" fn Java_com_malha_vpn_Core_stop(_: JNIEnv, _: JClass, s: jlo
     if s != 0 {
         guard((), || drop(unsafe { Box::from_raw(s as *mut Session) }));
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_malha_vpn_Core_qr(mut env: JNIEnv, _: JClass, t: JString) -> jstring {
-    let t = text(&mut env, &t);
-    give(&env, guard(None, || qr(&t).ok().map(|q| q.join("\n"))))
 }
 
 /// `luma` é o plano Y da câmera, num `ByteBuffer` direto.

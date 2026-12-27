@@ -374,13 +374,13 @@ impl Daemon {
         if nets == self.applied {
             return;
         }
-        let want: Vec<_> =
-            nets.iter().filter_map(|n| n.book.as_ref()).map(|b| (b.ip, b.prefix)).collect();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Some(dev) = &self.dev
-            && let Err(e) = tun::sync_addresses(dev, &mut self.extra, &want)
-        {
-            self.hub_error = Some(format!("{e:#}"));
+        if let Some(dev) = &self.dev {
+            let want: Vec<_> =
+                nets.iter().filter_map(|n| n.book.as_ref()).map(|b| (b.ip, b.prefix)).collect();
+            if let Err(e) = tun::sync_addresses(dev, &mut self.extra, &want) {
+                self.hub_error = Some(format!("{e:#}"));
+            }
         }
         self.applied = nets;
         self.push_networks();

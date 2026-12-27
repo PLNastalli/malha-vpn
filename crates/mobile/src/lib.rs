@@ -24,7 +24,7 @@ use malha_core::{
     engine,
     hub::{InviteSpec, Reply, Request, Role, Token},
     ipc::{ChatTarget, RadminRequest, State, ToEngine, ToUi},
-    look::Look,
+    look::{Colors, Look},
     net::{MIN_NEW_PASSWORD, MIN_PASSWORD, NetSecret},
     profile::{fingerprint, parse_duration, parse_server, parse_subnet},
 };
@@ -41,6 +41,8 @@ enum Cmd {
     Name { name: String },
     Create { name: String, password: String },
     Join { name: String, password: String },
+    /// Rede com o segredo já derivado: a extensão do iOS não tem memória para derivar.
+    Add { name: String, secret: String, create: bool },
     Leave { tag: String },
     Toggle { tag: String },
     Delete { tag: String },
@@ -72,7 +74,9 @@ enum Cmd {
     RadminNet { request: RadminRequest },
     ImportTheme { text: String },
     Theme { look: Look },
+    ResetTheme { light: bool },
     Script { text: String, on: bool },
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     Host { on: bool },
     /// Descritor aberto pelo sistema em resposta a um evento `tun`.
     Tun { fd: Option<i32> },
@@ -384,6 +388,11 @@ impl App {
             }
             Cmd::Create { name, password } => self.derive(id, name, password, true, derived),
             Cmd::Join { name, password } => self.derive(id, name, password, false, derived),
+            Cmd::Add { name, secret, create } => {
+                let secret = NetSecret::from_hex(&secret).map_err(|e| anyhow!("{e}"))?;
+                ensure!(self.config.add_network(name.trim().into(), &secret, create)?, "você já está nesta rede");
+                self.changed().await
+            }
             Cmd::Leave { tag } => { self.config.leave(&tag); self.changed().await }
             Cmd::Toggle { tag } => { self.config.toggle_network(&tag); self.changed().await }
             Cmd::Forget { tag, id } => { self.config.forget_member(&tag, &id); self.changed().await }
@@ -503,6 +512,15 @@ impl App {
                 self.save();
                 done()
             }
+            Cmd::ResetTheme { light } => {
+                self.config.look = if light {
+                    Look { light, colors: Colors::light(), ..Look::default() }
+                } else {
+                    Look::default()
+                };
+                self.save();
+                done()
+            }
             Cmd::Script { text, on } => {
                 self.script.save(text)?;
                 self.config.script = on;
@@ -556,14 +574,10 @@ impl App {
         create: bool,
         out: &mpsc::UnboundedSender<Derived>,
     ) -> Result<Option<Value>> {
-        let name = name.trim().to_string();
-        ensure!(!name.is_empty(), "preencha o nome");
-        let min = if create { MIN_NEW_PASSWORD } else { MIN_PASSWORD };
-        ensure!(password.chars().count() >= min, "a senha precisa de pelo menos {min} caracteres");
         let out = out.clone();
         tokio::task::spawn_blocking(move || {
-            let secret = NetSecret::derive(&name, &password).map_err(|e| anyhow!("{e}"));
-            let _ = out.send((id, name, create, secret));
+            let secret = derive(&name, &password, create);
+            let _ = out.send((id, name.trim().into(), create, secret));
         });
         Ok(None)
     }
@@ -620,8 +634,17 @@ impl App {
     }
 }
 
+/// Segredo de uma rede a partir do nome e da senha.
+pub fn derive(name: &str, password: &str, create: bool) -> Result<NetSecret> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "preencha o nome");
+    let min = if create { MIN_NEW_PASSWORD } else { MIN_PASSWORD };
+    ensure!(password.chars().count() >= min, "a senha precisa de pelo menos {min} caracteres");
+    NetSecret::derive(name, password).map_err(|e| anyhow!("{e}"))
+}
+
 /// QR Code como linhas de `0` e `1`.
-pub fn qr(text: &str) -> Result<Vec<String>> {
+fn qr(text: &str) -> Result<Vec<String>> {
     let code = qrcode::QrCode::new(text.as_bytes()).context("texto grande demais para um QR Code")?;
     let bits: Vec<char> = code.to_colors().iter()
         .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect();
@@ -665,5 +688,53 @@ mod tests {
         assert_eq!(shot(&t.link()), Some(t.link()));
         assert_eq!(shot("https://exemplo.com/outra-coisa"), None);
         assert_eq!(scan(100, 100, 100, &[0; 10]), None);
+    }
+
+    /// Os pedidos como as telas em Kotlin e Swift os escrevem.
+    #[test]
+    fn the_screens_and_the_core_agree() {
+        let hub = [
+            json!("Status"), json!("Users"), json!("Events"), json!("Networks"), json!("Settings"),
+            json!("Export"), json!("Restart"),
+            json!({ "Import": "{}" }), json!({ "ServerPassword": null }), json!({ "ServerPassword": "x" }),
+            json!({ "User": { "id": "a", "action": { "Admin": true } } }),
+            json!({ "User": { "id": "a", "action": { "Ban": false } } }),
+            json!({ "User": { "id": "a", "action": "Remove" } }),
+            json!({ "Edit": { "network": "n", "name": "a", "description": "", "invite_role": "Admin", "max_members": 9 } }),
+            json!({ "Delete": { "network": "n" } }), json!({ "Leave": { "network": "n" } }),
+            json!({ "Invites": { "network": "n" } }), json!({ "Pending": { "network": "n" } }),
+            json!({ "Bans": { "network": "n" } }),
+            json!({ "InviteEdit": { "network": "n", "invite": "i", "ttl": 3600, "max_uses": null } }),
+            json!({ "InviteRevoke": { "network": "n", "invite": null } }),
+            json!({ "Decide": { "network": "n", "id": "a", "accept": true } }),
+            json!({ "Member": { "network": "n", "id": "a", "action": "Kick" } }),
+            json!({ "Member": { "network": "n", "id": "a", "action": "Unban" } }),
+            json!({ "Member": { "network": "n", "id": "a", "action": { "Suspend": true } } }),
+            json!({ "Member": { "network": "n", "id": "a", "action": { "Role": "Owner" } } }),
+            json!({ "Member": { "network": "n", "id": "a", "action": { "Ip": "10.1.2.3" } } }),
+        ].map(|r| json!({ "hub": { "server": "s", "request": r } }));
+        let own = [
+            json!({ "power": { "on": true } }), json!({ "network_change": null }),
+            json!({ "visible": { "on": false } }), json!({ "tun": { "fd": 7 } }), json!({ "tun": { "fd": null } }),
+            json!({ "chat": { "network": "n", "text": "oi" } }), json!({ "chat": { "peer": "p", "text": "oi" } }),
+            json!({ "options": { "shield": true } }), json!({ "reset_theme": { "light": true } }),
+            json!({ "add": { "name": "a", "secret": "00", "create": true } }),
+            json!({ "theme": { "look": Look::default() } }), json!({ "import_theme": { "text": "" } }),
+            json!({ "script": { "text": "", "on": false } }), json!({ "host": { "on": true } }),
+            json!({ "radmin": { "on": true, "relay": false } }),
+            json!({ "radmin_net": { "request": { "Join": { "name": "a", "password": "b" } } } }),
+            json!({ "radmin_net": { "request": { "Leave": "n" } } }),
+            json!({ "radmin_net": { "request": { "Kick": { "network": "n", "member": "m" } } } }),
+            json!({ "close": { "tag": "n", "closed": true } }), json!({ "readmit": { "tag": "n" } }),
+            json!({ "invite": { "server": "s", "network": "n", "validity": "7d", "max_uses": null,
+                "password": "", "approval": false, "role": "Member" } }),
+            json!({ "create_on": { "server": "s", "name": "a", "description": "", "subnet": "" } }),
+            json!({ "add_server": { "address": "x", "password": "" } }),
+            json!({ "redeem": { "link": "x", "password": null } }),
+        ];
+        for cmd in hub.iter().chain(&own) {
+            let e = serde_json::from_value::<Envelope>(json!({ "id": 1, "do": cmd })).err();
+            assert!(e.is_none(), "{cmd}: {e:?}");
+        }
     }
 }
