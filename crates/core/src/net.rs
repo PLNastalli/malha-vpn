@@ -9,6 +9,9 @@ pub const SUBNET: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
 pub const PREFIX: u8 = 10;
 pub const BROADCAST: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 255);
 pub const MIN_PASSWORD: usize = 6;
+/// Para redes novas: quem adivinha a senha entra, e a tentativa pode ser feita
+/// longe daqui, contra o registro na DHT. Entrar em redes antigas aceita 6.
+pub const MIN_NEW_PASSWORD: usize = 10;
 
 /// Segredo de uma rede, derivado do nome e da senha.
 #[derive(Clone, PartialEq, Eq)]

@@ -2,7 +2,11 @@
 
 mod bridge;
 mod chat;
+mod code;
+mod live;
 mod model;
+mod script;
+mod style;
 mod tray;
 mod ui;
 
@@ -17,6 +21,9 @@ impl AssetSource for Assets {
         Ok(match path {
             "malha/power.svg" => Some(Cow::Borrowed(include_bytes!("../assets/power.svg"))),
             "malha/chat.svg" => Some(Cow::Borrowed(include_bytes!("../assets/chat.svg"))),
+            "malha/shield.svg" => {
+                Some(Cow::Borrowed(include_bytes!("../assets/shield.svg")))
+            }
             "malha/mesh.svg" => Some(Cow::Borrowed(include_bytes!("../assets/mesh.svg"))),
             _ => return gpui_kit_assets::AllAssets.load(path),
         })
@@ -55,7 +62,9 @@ fn main() -> anyhow::Result<()> {
         move |cx: &mut App| {
             gpui_component::init(cx);
             let model = cx.new(|cx| model::Model::new(config, cx));
-            ui::apply_theme(model.read(cx).config.light, cx);
+            model.update(cx, |m, cx| {
+                m.refresh(cx);
+            });
             tray::install(model.clone(), cx);
             ui::open(model, cx);
         },

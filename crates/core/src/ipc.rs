@@ -22,6 +22,8 @@ pub enum ToEngine {
     /// Somente as redes ativadas.
     Networks(Vec<NetCfg>),
     Firewall(bool),
+    /// Só deixa entrar resposta ao que este dispositivo começou.
+    Shield(bool),
     Chat { target: ChatTarget, text: String },
     /// Modo Radmin. Sem identidade, registra uma nova no serviço deles.
     /// `relay` proíbe canais P2P diretos entre os membros.

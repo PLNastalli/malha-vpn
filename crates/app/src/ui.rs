@@ -4,9 +4,10 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClipboardItem, Context, Div, Entity, Global, Hsla,
-    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
-    anchored, deferred, div, point, prelude::*, px, rgb, size, svg,
+    MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, ResizeEdge, SharedString, Stateful,
+    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowOptions, anchored, deferred, div, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode,
@@ -15,18 +16,23 @@ use gpui_component::{
 use malha_core::{
     config::Network,
     ipc::{ChatTarget, Link, RadminNet, RadminRequest},
-    net::MIN_PASSWORD,
+    look::Look,
+    net::{MIN_NEW_PASSWORD, MIN_PASSWORD},
 };
+
+mod draw;
 
 use crate::{
-    chat,
+    chat, code,
     model::{Model, tag_of},
-
+    style,
 };
 
+/// Cores e medidas do tema, prontas para desenhar.
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Hsla,
+    pub bar: Hsla,
     pub card: Hsla,
     pub header: Hsla,
     pub popup: Hsla,
@@ -35,28 +41,91 @@ pub struct Palette {
     pub text: Hsla,
     pub dim: Hsla,
     pub accent: Hsla,
+    pub logo: Hsla,
+    pub status: Hsla,
+    pub power: Hsla,
+    pub ring: Hsla,
+    pub off: Hsla,
+    pub warn: Hsla,
+    pub button: Hsla,
+    pub button_text: Hsla,
+    pub field: Hsla,
+    pub signal: Hsla,
+    pub relay: Hsla,
     pub icon: Hsla,
+    pub star: Hsla,
+    scale: f32,
+    pub radius: Pixels,
+    pub row: Pixels,
+    pub gap: Pixels,
 }
 
-pub fn palette(light: bool) -> Palette {
-    let c = |h: u32| -> Hsla { rgb(h).into() };
-    if light {
-        Palette {
-            bg: c(0xeef2f6), card: c(0xffffff), header: c(0xcfe1f1), popup: c(0xffffff),
-            hover: c(0xdbe8f3), border: c(0xb9c6d2), text: c(0x17212b), dim: c(0x66747f),
-            accent: c(0x1b7f93), icon: c(0x5b86ad),
-        }
-    } else {
-        Palette {
-            bg: c(0x0c131b), card: c(0x232c39), header: c(0x2a5178), popup: c(0x1b2430),
-            hover: c(0x33445a), border: c(0x3a4656), text: c(0xffffff), dim: c(0x93a0ae),
-            accent: c(0x45a3b5), icon: c(0x4f7ea8),
-        }
+impl Palette {
+    /// Tamanho de letra (e do que acompanha a letra) na escala escolhida.
+    pub fn fs(&self, size: f32) -> Pixels {
+        px(size * self.scale)
     }
 }
 
-pub fn apply_theme(light: bool, cx: &mut App) {
-    Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+pub fn hsla(c: u32) -> Hsla {
+    rgb(c).into()
+}
+
+pub fn palette(l: &Look) -> Palette {
+    let c = &l.colors;
+    Palette {
+        bg: hsla(c.bg),
+        bar: hsla(c.bar),
+        card: hsla(c.card),
+        header: hsla(c.header),
+        popup: hsla(c.popup),
+        hover: hsla(c.hover),
+        border: hsla(c.border),
+        text: hsla(c.text),
+        dim: hsla(c.dim),
+        accent: hsla(c.accent),
+        logo: hsla(c.logo),
+        status: hsla(c.status),
+        power: hsla(c.power),
+        ring: hsla(c.ring),
+        off: hsla(c.off),
+        warn: hsla(c.warn),
+        button: hsla(c.button),
+        button_text: hsla(c.button_text),
+        field: hsla(c.field),
+        signal: hsla(c.signal),
+        relay: hsla(c.relay),
+        icon: hsla(c.chat),
+        star: hsla(c.star),
+        scale: l.text as f32 / 100.,
+        radius: px(l.radius as f32),
+        row: px(l.row as f32),
+        gap: px(l.gap as f32),
+    }
+}
+
+/// Leva o tema às peças prontas (campos, controles deslizantes, seletor de cor).
+pub fn apply_theme(l: &Look, cx: &mut App) {
+    Theme::change(if l.light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+    let p = palette(l);
+    let t = Theme::global_mut(cx);
+    t.radius = p.radius.min(px(8.));
+    t.colors.foreground = p.text;
+    t.colors.caret = p.text;
+    t.colors.muted_foreground = p.dim;
+    t.colors.border = p.border;
+    t.colors.input = p.border;
+    t.colors.ring = p.accent;
+    t.colors.popover = p.popup;
+    t.colors.popover_foreground = p.text;
+    t.colors.primary = p.button;
+    t.colors.primary_foreground = p.button_text;
+    t.colors.slider_bar = p.accent;
+    t.tokens.slider_bar = p.accent.into();
+    t.tokens.popover = p.popup.into();
+    // Cada janela pinta o próprio fundo, que pode ser translúcido.
+    t.tokens.background = gpui::transparent_black().into();
+    cx.refresh_windows();
 }
 
 #[derive(Default)]
@@ -76,7 +145,7 @@ pub fn window_options(title: &str, w: f32, h: f32, cx: &App) -> WindowOptions {
             traffic_light_position: Some(point(px(9.), px(9.))),
         }),
         window_decorations: Some(WindowDecorations::Client),
-        window_min_size: Some(size(px(300.), px(320.))),
+        window_min_size: Some(size(px(280.), px(320.))),
         app_id: Some("malha".into()),
         ..Default::default()
     }
@@ -89,7 +158,7 @@ pub fn open(model: Entity<Model>, cx: &mut App) {
     {
         return;
     }
-    let opts = window_options("Malha VPN", 324., 438., cx);
+    let opts = window_options("Malha VPN", 310., 436., cx);
     let w = cx.open_window(opts, move |window, cx| {
         cx.default_global::<MainWindow>().0 = Some(window.window_handle());
         let view = cx.new(|cx| Main::new(model, cx));
@@ -113,29 +182,31 @@ pub fn titlebar(id: &'static str, title: AnyElement, p: Palette) -> impl IntoEle
     let button = |id: &'static str, label: &'static str, area| {
         div()
             .id(id)
-            .w(px(33.))
+            .w(px(40.))
             .h_full()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(15.))
+            .text_size(px(17.))
             .hover(|s| s.bg(p.hover))
             .window_control_area(area)
             .child(label)
     };
     div()
         .id(id)
-        .h(px(32.))
+        .h(px(40.))
         .w_full()
         .flex_none()
         .flex()
         .items_center()
+        .bg(p.bar)
         .child(
             div()
                 .id("drag")
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .pl(px(66.))
+                .pl(px(if cfg!(target_os = "macos") { 66. } else { 30. }))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -154,6 +225,15 @@ pub fn titlebar(id: &'static str, title: AnyElement, p: Palette) -> impl IntoEle
                 b.on_click(|_, w, _| w.remove_window())
             }))
         })
+}
+
+/// Sombra fina sob a barra de título.
+pub fn bar_shadow() -> Div {
+    div().h(px(5.)).w_full().flex_none().bg(linear_gradient(
+        180.,
+        linear_color_stop(gpui::black().opacity(0.35), 0.),
+        linear_color_stop(gpui::black().opacity(0.), 1.),
+    ))
 }
 
 #[derive(Clone)]
@@ -187,6 +267,7 @@ enum Dialog {
 }
 
 struct Form {
+    labels: Vec<&'static str>,
     /// Tipo de rede escolhido em Criar/Conectar; P2P é o padrão.
     radmin: bool,
     inputs: Vec<Entity<InputState>>,
@@ -200,6 +281,8 @@ struct Main {
     menu: Option<(Menu, Point<Pixels>)>,
     dialog: Option<(Dialog, Form)>,
     collapsed: HashSet<String>,
+    /// Transparência já pedida ao sistema para esta janela.
+    translucent: bool,
     _obs: Subscription,
 }
 
@@ -230,15 +313,21 @@ fn chat_icon(color: Hsla, s: f32) -> impl IntoElement {
     svg().path("malha/chat.svg").size(px(s)).text_color(color)
 }
 
-fn button(id: &'static str, label: &str, primary: bool, p: Palette) -> Stateful<Div> {
+pub fn button(id: &'static str, label: &str, primary: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(14.))
-        .py(px(4.))
-        .rounded(px(5.))
+        .min_w(px(84.))
+        .px(px(12.))
+        .py(px(5.))
+        .flex()
+        .justify_center()
+        .rounded(p.radius.min(px(12.)))
+        .border_1()
+        .border_color(if primary { p.button_text.opacity(0.8) } else { p.button })
         .cursor_pointer()
-        .bg(if primary { p.accent } else { p.hover })
-        .when(primary, |d| d.text_color(gpui::white()))
+        .bg(p.button)
+        .text_color(p.button_text)
+        .font_weight(gpui::FontWeight::BOLD)
         .hover(|s| s.opacity(0.85))
         .child(label.to_string())
 }
@@ -247,15 +336,16 @@ fn button(id: &'static str, label: &str, primary: bool, p: Palette) -> Stateful<
 fn signal(link: Option<(Link, u32)>, p: Palette) -> impl IntoElement {
     let (bars, color) = match link {
         None => (0, p.dim),
-        Some((Link::Relay, _)) => (2, rgb(0xe0a526).into()),
+        Some((Link::Relay, _)) => (2, p.relay),
         Some((_, rtt)) => (
             if rtt < 80 { 4 } else if rtt < 160 { 3 } else { 2 },
-            rgb(0x2fb32f).into(),
+            p.signal,
         ),
     };
     div()
-        .w(px(19.))
-        .h(px(11.))
+        .w(px(26.))
+        .flex_none()
+        .h(px(13.))
         .flex()
         .items_end()
         .gap(px(1.5))
@@ -264,16 +354,47 @@ fn signal(link: Option<(Link, u32)>, p: Palette) -> impl IntoElement {
         })
         .children((if link.is_none() { 1 } else { 0 }..4).map(move |i| {
             div()
-                .w(px(2.5))
-                .h(px(3. + 2.4 * i as f32))
+                .w(px(3.))
+                .rounded(px(1.))
+                .h(px(4. + 3. * i as f32))
                 .bg(if i < bars { color } else { p.dim.opacity(0.4) })
+        }))
+}
+
+/// Botão redondo. O GPUI não tem degradê radial; discos cada vez menores e mais
+/// claros dão o mesmo volume.
+fn knob(size: f32, color: Hsla, gradient: bool, p: Palette) -> Stateful<Div> {
+    let disc = |d: f32, c: Hsla| {
+        div().absolute().top(px((size - d) / 2.)).left(px((size - d) / 2.)).size(px(d))
+            .rounded_full().bg(c)
+    };
+    let inner = size - 10.;
+    let steps = if gradient { 14 } else { 1 };
+    div()
+        .id("power")
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .text_color(gpui::white())
+        .font_weight(gpui::FontWeight::BOLD)
+        .child(disc(size, p.ring))
+        .child(disc(size - 7., gpui::white().opacity(0.9)))
+        .children((0..steps).map(|i| {
+            let c = Hsla { l: (color.l + 0.012 * i as f32).min(0.92), ..color };
+            disc(inner * (1. - i as f32 / 16.), c)
         }))
 }
 
 impl Main {
     fn new(model: Entity<Model>, cx: &mut Cx) -> Self {
         let _obs = cx.observe(&model, |_, _, cx| cx.notify());
-        Self { model, menu: None, dialog: None, collapsed: HashSet::new(), _obs }
+        Self { model, menu: None, dialog: None, collapsed: HashSet::new(), translucent: false, _obs }
     }
 
     fn t(&self, pt: &'static str, en: &'static str, cx: &App) -> &'static str {
@@ -286,7 +407,7 @@ impl Main {
     }
 
     fn open_dialog(&mut self, d: Dialog, window: &mut Window, cx: &mut Cx) {
-        let fields: Vec<(&str, bool, String)> = match d {
+        let fields: Vec<(&'static str, bool, String)> = match d {
             Dialog::Name => {
                 vec![(self.t("Nome", "Name", cx), false, self.model.read(cx).config.name.clone())]
             }
@@ -301,12 +422,12 @@ impl Main {
             ],
             _ => vec![],
         };
+        let labels = fields.iter().map(|f| f.0).collect();
         let inputs: Vec<_> = fields
             .into_iter()
-            .map(|(label, secret, value)| {
+            .map(|(_, secret, value)| {
                 cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder(label)
                         .masked(secret)
                         .default_value(value)
                 })
@@ -325,7 +446,7 @@ impl Main {
         if let Some(first) = inputs.first() {
             first.update(cx, |s, cx| s.focus(window, cx));
         }
-        self.dialog = Some((d, Form { radmin: false, inputs, error: None, busy: false, _subs }));
+        self.dialog = Some((d, Form { labels, radmin: false, inputs, error: None, busy: false, _subs }));
         cx.notify();
     }
 
@@ -343,6 +464,13 @@ impl Main {
             }
             // Redes públicas do Radmin não têm senha.
             Dialog::Join if form.radmin && v[1].is_empty() => None,
+            Dialog::Create if !form.radmin && v[1].chars().count() < MIN_NEW_PASSWORD => {
+                Some(self.t(
+                    "Use pelo menos 10 caracteres: quem descobrir a senha entra na rede.",
+                    "Use at least 10 characters: anyone who guesses it can join.",
+                    cx,
+                ))
+            }
             Dialog::Create | Dialog::Join if v[1].chars().count() < MIN_PASSWORD => Some(self.t(
                 "A senha precisa de pelo menos 6 caracteres.",
                 "The password needs at least 6 characters.",
@@ -440,12 +568,18 @@ impl Main {
     fn render_menu(&self, menu: &Menu, p: Palette, cx: &mut Cx) -> AnyElement {
         type Act = Box<dyn Fn(&mut Main, &mut Window, &mut Cx)>;
         let mut items: Vec<(&'static str, bool, Act)> = vec![];
+        let line = || -> (&'static str, bool, Act) { ("", false, Box::new(|_, _, _| {})) };
         let dialog = |d: Dialog| -> Act { Box::new(move |t, w, cx| t.open_dialog(d.clone(), w, cx)) };
         match menu {
             Menu::System => {
                 items.push((self.t("Alterar nome", "Change name", cx), true, dialog(Dialog::Name)));
                 let s = self.t("Configurações", "Settings", cx);
                 items.push((s, true, dialog(Dialog::Settings)));
+                let s = self.t("Personalizar", "Customize", cx);
+                items.push((s, true, Box::new(|this, _, cx| style::open(this.model.clone(), cx))));
+                let s = self.t("Código", "Code", cx);
+                items.push((s, true, Box::new(|this, _, cx| code::open(this.model.clone(), cx))));
+                items.push(line());
                 items.push((self.t("Sair", "Exit", cx), true, Box::new(|_, _, cx| cx.quit())));
             }
             Menu::Network => {
@@ -471,6 +605,7 @@ impl Main {
                 items.push((s, true, Box::new(move |this, _, cx| {
                     this.model.update(cx, |m, cx| { m.toggle_network(&t); cx.notify() })
                 })));
+                items.push(line());
                 let s = self.t("Propriedades", "Properties", cx);
                 items.push((s, true, dialog(Dialog::Net(tag.clone()))));
                 if self.model.read(cx).owns(tag) {
@@ -525,6 +660,7 @@ impl Main {
                 })));
                 let s = self.t("Pastas compartilhadas", "Shared folders", cx);
                 items.push((s, online, Box::new(move |_, _, cx| open_shares(&ip, cx))));
+                items.push(line());
                 let s = self.t("Propriedades e ping", "Properties and ping", cx);
                 items.push((s, true, dialog(Dialog::Member(id.clone()))));
                 if self.model.read(cx).owns(network) {
@@ -543,6 +679,7 @@ impl Main {
                 let admin = self.model.read(cx).radmin_network(id).is_some_and(|n| n.admin);
                 let s = self.t("Propriedades", "Properties", cx);
                 items.push((s, true, dialog(Dialog::RadminNet(id.clone()))));
+                items.push(line());
                 let s = self.t("Sair da rede", "Leave network", cx);
                 items.push((s, true, dialog(Dialog::RadminLeave(id.clone()))));
                 if admin {
@@ -562,6 +699,7 @@ impl Main {
                 })));
                 let s = self.t("Pastas compartilhadas", "Shared folders", cx);
                 items.push((s, online, Box::new(move |_, _, cx| open_shares(&ip, cx))));
+                items.push(line());
                 let s = self.t("Propriedades", "Properties", cx);
                 let (network, id) = (network.clone(), id.clone());
                 let d = Dialog::RadminMember { network: network.clone(), id: id.clone() };
@@ -574,9 +712,9 @@ impl Main {
         }
         div()
             .occlude()
-            .min_w(px(150.))
-            .py(px(4.))
-            .rounded(px(5.))
+            .min_w(px(170.))
+            .p(px(2.))
+            .text_color(p.text)
             .border_1()
             .border_color(p.border)
             .bg(p.popup)
@@ -586,10 +724,14 @@ impl Main {
                 cx.notify();
             }))
             .children(items.into_iter().enumerate().map(|(i, (label, on, act))| {
+                if label.is_empty() {
+                    return div().h(px(1.)).mx(px(2.)).my(px(3.)).bg(p.border).into_any_element();
+                }
                 div()
                     .id(("item", i))
-                    .px(px(12.))
-                    .py(px(4.))
+                    .pl(px(26.))
+                    .pr(px(16.))
+                    .py(px(5.))
                     .child(label)
                     .when(!on, |d| d.text_color(p.dim.opacity(0.6)))
                     .when(on, |d| {
@@ -601,6 +743,7 @@ impl Main {
                             },
                         ))
                     })
+                    .into_any_element()
             }))
             .into_any_element()
     }
@@ -651,20 +794,31 @@ impl Main {
             }
             Dialog::Settings => {
                 confirm = None;
-                let (light, en) = (m.config.light, m.config.english);
+                let en = m.config.english;
                 let (fw, no) = (m.config.firewall, m.config.notifications);
                 let labels = [
-                    m.t("Tema", "Theme"), m.t("Idioma", "Language"),
+                    m.t("Aparência", "Appearance"), m.t("Idioma", "Language"),
                     m.t("Notificações", "Notifications"),
                     m.t("Permitir todos os aplicativos no firewall", "Allow all apps in firewall"),
                 ];
                 let onoff = [m.t("Ativado", "On"), m.t("Desligado", "Off")];
-                let theme = [m.t("Escuro", "Dark"), m.t("Claro", "Light")];
-                body.push(self.choice(0, labels[0], theme, !light, p, cx, |m, v, cx| {
-                    m.config.light = !v;
-                    m.save();
-                    apply_theme(!v, cx);
-                }));
+                body.push(
+                    div().flex().items_center().gap(px(8.))
+                        .child(div().flex_1().child(labels[0]))
+                        .child(button("customize", m.t("Personalizar", "Customize"), false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                style::open(this.model.clone(), cx);
+                                cx.notify();
+                            })))
+                        .child(button("code", m.t("Código", "Code"), false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                code::open(this.model.clone(), cx);
+                                cx.notify();
+                            })))
+                        .into_any_element(),
+                );
                 body.push(self.choice(1, labels[1], ["Português", "English"], !en, p, cx,
                     |m, v, _| { m.config.english = !v; m.save() }));
                 body.push(self.choice(2, labels[2], onoff, no, p, cx,
@@ -679,6 +833,9 @@ impl Main {
                     body.push(self.choice(5, label, names, direct, p, cx,
                         |m, v, _| m.set_radmin_relay(!v)));
                 }
+                let label = self.t("Escudo: ninguém acessa este PC", "Shield: block access to this PC", cx);
+                let on = self.model.read(cx).config.shield;
+                body.push(self.choice(6, label, onoff, on, p, cx, |m, v, _| m.set_shield(v)));
                 if cfg!(windows) {
                     body.push(self.choice(3, labels[3], onoff, fw, p, cx,
                         |m, v, _| m.set_firewall(v)));
@@ -732,7 +889,7 @@ impl Main {
                         body.push(row(m.t("Recebido", "Received"), bytes(x.rx)).into_any_element());
                         body.push(row(m.t("Enviado", "Sent"), bytes(x.tx)).into_any_element());
                         if x.conflict {
-                            body.push(div().text_color(rgb(0xe05555)).child(m.t(
+                            body.push(div().text_color(p.off).child(m.t(
                                 "Outro membro já usa este IP virtual.",
                                 "Another member already uses this virtual IP.",
                             )).into_any_element());
@@ -835,11 +992,11 @@ impl Main {
             body.push(
                 div().flex().items_center().gap(px(8.))
                     .child(div().flex_1().child(kind_label))
-                    .child(div().flex().rounded(px(5.)).overflow_hidden().bg(p.hover).children(
+                    .child(div().flex().rounded(p.radius.min(px(10.))).overflow_hidden().bg(p.field).children(
                         kinds.into_iter().enumerate().map(|(i, name)| {
                             div().id(("kind", i)).px(px(8.)).py(px(3.)).cursor_pointer()
                                 .when((i == 1) == radmin, |d| {
-                                    d.bg(p.accent).text_color(gpui::white())
+                                    d.bg(p.button).text_color(p.button_text)
                                 })
                                 .child(name)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -866,52 +1023,78 @@ impl Main {
             .id("backdrop")
             .occlude()
             .absolute()
-            .top(px(32.))
+            .top(px(40.))
             .left_0()
             .right_0()
             .bottom_0()
-            .bg(gpui::black().opacity(0.55))
+            .bg(gpui::black().opacity(0.45))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .id("dialog")
-                    .w(px(288.))
+                    .w(px(294.))
                     .max_h_full()
-                    .overflow_y_scroll()
-                    .p(px(14.))
                     .flex()
                     .flex_col()
-                    .gap(px(9.))
-                    .rounded(px(8.))
                     .border_1()
-                    .border_color(p.border)
-                    .bg(p.card)
-                    .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::BOLD)
-                        .text_color(p.accent).child(title))
-                    .children(body)
-                    .children(form.inputs.iter().map(|i| Input::new(i).small()))
-                    .when_some(form.error.clone(), |d, e| {
-                        d.child(div().text_color(rgb(0xe05555)).child(e))
-                    })
+                    .border_color(p.accent)
+                    .bg(p.bg)
+                    .shadow_lg()
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(button("cancel", cancel, false, p).on_click(cx.listener(
-                                |this, _, _, cx| {
+                        div().h(px(34.)).flex_none().pl(px(10.)).flex().items_center().bg(p.bar)
+                            .child(div().flex_1().min_w_0().truncate().text_size(p.fs(14.))
+                                .child(title))
+                            .child(div().id("dialog-x").w(px(34.)).h_full().flex().items_center()
+                                .justify_center().text_size(px(15.)).cursor_pointer()
+                                .hover(|s| s.bg(p.hover)).child("✕")
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.dialog = None;
                                     cx.notify();
-                                },
-                            )))
-                            .when_some(confirm, |d, label| {
-                                let label = if form.busy { wait } else { label };
-                                d.child(button("ok", label, true, p).on_click(
-                                    cx.listener(|this, _, w, cx| this.submit(w, cx)),
-                                ))
-                            }),
+                                }))),
+                    )
+                    .child(bar_shadow())
+                    .child(
+                        div()
+                            .id("dialog")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(10.))
+                            .pt(px(4.))
+                            .pb(px(10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .children(form.inputs.iter().zip(&form.labels).map(|(i, label)| {
+                                div().flex().items_center().gap(px(6.))
+                                    .child(div().w(px(96.)).flex_none().child(*label))
+                                    .child(div().flex_1().min_w_0().rounded(px(5.)).bg(p.card)
+                                        .child(Input::new(i).small()))
+                            }))
+                            .children(body)
+                            .when_some(form.error.clone(), |d, e| {
+                                d.child(div().text_color(p.off).child(e))
+                            })
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(6.))
+                                    .when_some(confirm, |d, label| {
+                                        let label = if form.busy { wait } else { label };
+                                        d.child(button("ok", label, true, p).on_click(
+                                            cx.listener(|this, _, w, cx| this.submit(w, cx)),
+                                        ))
+                                    })
+                                    .child(button("cancel", cancel, false, p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dialog = None;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
                     ),
             )
             .into_any_element()
@@ -933,7 +1116,7 @@ impl Main {
             .items_center()
             .gap(px(8.))
             .child(div().flex_1().min_w_0().child(label.to_string()))
-            .child(div().flex().rounded(px(5.)).overflow_hidden().bg(p.hover).children(
+            .child(div().flex().rounded(p.radius.min(px(10.))).overflow_hidden().bg(p.field).children(
                 names.into_iter().enumerate().map(|(i, name)| {
                     let value = i == 0;
                     div()
@@ -941,7 +1124,7 @@ impl Main {
                         .px(px(8.))
                         .py(px(3.))
                         .cursor_pointer()
-                        .when(value == first, |d| d.bg(p.accent).text_color(gpui::white()))
+                        .when(value == first, |d| d.bg(p.button).text_color(p.button_text))
                         .child(name)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.model.update(cx, |m, cx| { set(m, value, cx); cx.notify() });
@@ -953,58 +1136,56 @@ impl Main {
 
     // ---- conteúdo
 
-    fn render_status(&self, p: Palette, cx: &mut Cx) -> impl IntoElement {
+    fn render_knob(&self, p: Palette, cx: &mut Cx) -> impl IntoElement + use<> {
+        let m = self.model.read(cx);
+        let (color, caption) = if m.state.power {
+            (p.power, "ON")
+        } else if m.starting {
+            (p.warn, "…")
+        } else {
+            (p.off, "OFF")
+        };
+        let size = m.look().knob as f32;
+        knob(size, color, m.look().gradient, p)
+            .text_size(px(size * 0.17))
+            .child(svg().path("malha/power.svg").size(px(size * 0.27)).text_color(gpui::white()))
+            .child(caption)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.model.update(cx, |m, cx| m.toggle_power(cx))
+            }))
+    }
+
+    fn render_status(&self, p: Palette, cx: &mut Cx) -> impl IntoElement + use<> {
+        let knob = self.render_knob(p, cx).into_any_element();
         let m = self.model.read(cx);
         let on = m.state.power;
-        let (label, color): (&str, Hsla) = if on && m.state.online {
-            ("Online", p.accent)
+        let (label, color) = if on && m.state.online {
+            ("Online", p.status)
         } else if on || m.starting {
-            (m.t("Conectando…", "Connecting…"), rgb(0xb98a24).into())
+            (m.t("Conectando…", "Connecting…"), p.warn)
         } else {
-            ("Offline", rgb(0x8a4048).into())
+            ("Offline", p.off)
         };
-        let knob: Hsla = if on {
-            rgb(0x25b3cb).into()
-        } else if m.starting {
-            rgb(0xb98a24).into()
-        } else {
-            rgb(0xb8434d).into()
-        };
+        let show_ip = m.look().show_ip;
         let ip = m.state.ip.clone();
         div()
-            .mx(px(11.))
-            .p(px(8.))
+            .id("status")
+            .mx(px(10.))
+            .px(px(9.))
+            .py(px(9.))
             .flex_none()
-            .rounded(px(8.))
+            .rounded(p.radius)
             .bg(p.card)
+            // Caminho para "Personalizar" mesmo com a barra de menus escondida.
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                this.open_menu(Menu::System, e.position, cx)
+            }))
             .child(
                 div()
                     .flex()
                     .gap(px(7.))
                     .child(
-                        div()
-                            .id("power")
-                            .size(px(62.))
-                            .flex_none()
-                            .rounded_full()
-                            .border_3()
-                            .border_color(p.text.opacity(0.35))
-                            .bg(knob)
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.88))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .text_color(gpui::white())
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(svg().path("malha/power.svg").size(px(20.))
-                                .text_color(gpui::white()))
-                            .child(if on { "ON" } else if m.starting { "…" } else { "OFF" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.model.update(cx, |m, cx| m.toggle_power(cx))
-                            })),
+                        knob,
                     )
                     .child(
                         div()
@@ -1014,22 +1195,23 @@ impl Main {
                             .flex_col()
                             .items_start()
                             .child(
-                                div().w_full().truncate().text_size(px(16.)).text_color(p.accent)
+                                div().w_full().truncate().text_size(p.fs(17.)).text_color(p.accent)
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .child(m.config.name.clone()),
                             )
-                            .child(
+                            .when(show_ip, |d| d.child(
                                 div()
                                     .id("ip")
                                     .cursor_pointer()
+                                    .text_size(p.fs(15.))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .child(if ip.is_empty() { "—".into() } else { ip.clone() })
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(ip.clone()))
                                     }),
-                            )
+                            ))
                             .child(
-                                div().mt(px(3.)).px(px(7.)).py(px(1.)).rounded(px(5.)).bg(color)
+                                div().mt(px(3.)).px(px(10.)).py(px(1.)).rounded_full().bg(color)
                                     .text_color(gpui::white())
                                     .font_weight(gpui::FontWeight::BOLD).child(label.to_string()),
                             ),
@@ -1044,14 +1226,14 @@ impl Main {
                 d.child(div().mt(px(6.)).text_color(p.dim).child(text))
             })
             .when_some(m.notice.clone(), |d, n| {
-                d.child(div().id("notice").mt(px(6.)).cursor_pointer().text_color(rgb(0xe0a526))
+                d.child(div().id("notice").mt(px(6.)).cursor_pointer().text_color(p.warn)
                     .child(format!("{n}  ✕"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.model.update(cx, |m, cx| { m.notice = None; cx.notify() })
                     })))
             })
             .when_some(m.error.clone(), |d, e| {
-                d.child(div().mt(px(6.)).text_color(rgb(0xe05555)).child(e))
+                d.child(div().mt(px(6.)).text_color(p.off).child(e))
             })
     }
 
@@ -1117,23 +1299,30 @@ impl Main {
     fn render_network(&self, i: usize, n: NetView, p: Palette, cx: &mut Cx) -> impl IntoElement {
         let NetView { key, name, enabled, note, menu, chat, rows } = n;
         let open = enabled && !self.collapsed.contains(&key);
+        let look = self.model.read(cx).look().clone();
+        let hidden = |x: &Row| !look.show_offline && x.link.is_none();
+        let rows: Vec<Row> = rows.into_iter().filter(|x| !hidden(x)).collect();
+        let chat = chat.filter(|_| look.show_chat);
         let m = self.model.read(cx);
         let unread = chat.as_ref().is_some_and(|c| m.unread.contains(c));
         let empty = m.t("Nenhum outro membro ainda", "No other members yet");
         div()
-            .mb(px(6.))
-            .rounded(px(8.))
+            .mb(p.gap)
+            .p(px(5.))
+            .rounded(p.radius)
             .bg(p.card)
             .child(
                 div()
                     .id(("net", i))
-                    .h(px(20.))
+                    .h(p.row)
                     .px(px(8.))
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .rounded(px(8.))
-                    .bg(if enabled { p.header } else { p.hover.opacity(0.5) })
+                    .rounded(p.radius.max(px(4.)))
+                    .bg(p.header)
+                    .hover(|s| s.bg(p.hover))
+                    .when(!enabled, |d| d.text_color(p.dim))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.collapsed.remove(&key) {
@@ -1147,7 +1336,7 @@ impl Main {
                         },
                     ))
                     .child(div().w(px(9.)).text_size(px(8.)).child(if open { "▼" } else { "▶" }))
-                    .child(div().flex_1().min_w_0().truncate()
+                    .child(div().flex_1().min_w_0().truncate().text_size(p.fs(13.))
                         .font_weight(gpui::FontWeight::BOLD).child(name))
                     .when_some(note, |d, n| d.child(div().text_color(p.dim).child(n)))
                     .when_some(chat, |d, t| {
@@ -1155,7 +1344,7 @@ impl Main {
                             div()
                                 .id("netchat")
                                 .child(chat_icon(
-                                    if unread { rgb(0xf0a030).into() } else { p.icon }, 15.))
+                                    if unread { p.warn } else { p.icon }, 15.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     chat::open(this.model.clone(), Some(t.clone()), cx);
@@ -1166,18 +1355,19 @@ impl Main {
             .when(open, |d| {
                 d.child(
                     div()
-                        .py(px(4.))
+                        .pt(px(2.))
                         .when(rows.is_empty(), |d| {
-                            d.child(div().px(px(18.)).text_color(p.dim).child(empty))
+                            d.child(div().px(px(24.)).pb(px(3.)).text_color(p.dim).child(empty))
                         })
                         .children(rows.into_iter().enumerate().map(|(j, x)| {
                             let Row { link, unread, owner, name, ip, menu, chat } = x;
                             let color = if link.is_some() { p.text } else { p.dim };
                             div()
                                 .id(("member", i * 10_000 + j))
-                                .h(px(20.))
-                                .pl(px(18.))
+                                .h(p.row)
+                                .pl(px(20.))
                                 .pr(px(8.))
+                                .rounded_full()
                                 .flex()
                                 .items_center()
                                 .text_color(color)
@@ -1192,18 +1382,115 @@ impl Main {
                                         chat::open(this.model.clone(), chat.clone(), cx);
                                     }
                                 }))
-                                .child(signal(link, p))
+                                .when(look.show_signal, |d| d.child(signal(link, p)))
                                 .child(div().flex_1().min_w_0().truncate().child(name))
-                                .when(owner, |d| {
-                                    d.child(div().mr(px(4.)).text_color(rgb(0xe0b03a)).child("★"))
+                                .when(owner && look.show_star, |d| {
+                                    d.child(div().mr(px(4.)).text_color(p.star).child("★"))
                                 })
                                 .when(unread, |d| {
-                                    d.child(chat_icon(rgb(0xf0a030).into(), 12.))
+                                    d.child(chat_icon(p.warn, 12.))
                                 })
-                                .child(div().w(px(100.)).flex_none().text_right().child(ip))
+                                .when(look.show_member_ip, |d| {
+                                    d.child(div().ml(px(4.)).flex_none().text_right().child(ip))
+                                })
                         })),
                 )
             })
+    }
+
+    fn render_menubar(&self, p: Palette, cx: &mut Cx) -> impl IntoElement + use<> {
+        let m = self.model.read(cx);
+        let look = m.look().clone();
+        let unread = !m.unread.is_empty();
+        let menus = [
+            (m.t("Sistema", "System"), Menu::System),
+            (m.t("Rede", "Network"), Menu::Network),
+            (m.t("Ajuda", "Help"), Menu::Help),
+        ];
+        div()
+            .flex_none()
+            .when(look.show_menu, |d| {
+                d.child(
+                    div()
+                        .h(px(29.))
+                        .flex_none()
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .text_size(p.fs(13.))
+                        .children(menus.into_iter().enumerate().map(|(i, (label, menu))| {
+                            div()
+                                .id(("menu", i))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(label)
+                                .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                                    let at = point(e.position().x - px(12.), px(72.));
+                                    this.open_menu(menu.clone(), at, cx)
+                                }))
+                        }))
+                        .child(div().flex_1())
+                        .when(look.show_chat, |d| {
+                            d.child(
+                                div()
+                                    .id("chats")
+                                    .cursor_pointer()
+                                    .child(chat_icon(if unread { p.warn } else { p.icon }, 18.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        chat::open(this.model.clone(), None, cx)
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(!look.show_menu, |d| d.child(div().h(px(5.)).flex_none()))
+    }
+
+    fn render_networks(&self, p: Palette, cx: &mut Cx) -> impl IntoElement + use<> {
+        let m = self.model.read(cx);
+        let networks = m.config.networks.clone();
+        let labels = [
+            m.t("Criar rede", "Create network"),
+            m.t("Conectar à rede", "Join network"),
+        ];
+        let radmin = m.state.radmin.clone();
+        let mut views: Vec<NetView> = networks.iter().map(|n| self.p2p_view(n, cx)).collect();
+        views.extend(radmin.iter().flat_map(|r| &r.networks).map(|n| self.radmin_view(n, cx)));
+        let list: Vec<_> = views.into_iter().enumerate()
+            .map(|(i, n)| self.render_network(i, n, p, cx).into_any_element())
+            .collect();
+        let start = list.is_empty().then(|| {
+            div().h_full().flex().items_center().justify_center().child(
+                div()
+                    .w(px(222.))
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .rounded(p.radius + px(6.))
+                    .border_2()
+                    .border_color(p.border)
+                    .bg(p.field)
+                    .child(button("start-create", labels[0], true, p).py(px(7.)).on_click(
+                        cx.listener(|this, _, w, cx| this.open_dialog(Dialog::Create, w, cx)),
+                    ))
+                    .child(button("start-join", labels[1], false, p).py(px(7.)).on_click(
+                        cx.listener(|this, _, w, cx| this.open_dialog(Dialog::Join, w, cx)),
+                    )),
+            )
+        });
+
+        div()
+            .id("networks")
+            .flex_1()
+            .min_h_0()
+            .mt(p.gap)
+            .px(px(10.))
+            .overflow_y_scroll()
+            .children(start)
+            .children(list)
     }
 }
 
@@ -1228,100 +1515,130 @@ fn bytes(n: u64) -> String {
     }
 }
 
+/// Alça no canto para mudar o tamanho da janela.
+fn grip(p: Palette) -> impl IntoElement {
+    let dot = |x: f32, y: f32| {
+        div().absolute().right(px(2. + x * 4.)).bottom(px(2. + y * 4.)).size(px(3.))
+            .bg(p.dim.opacity(0.8))
+    };
+    div()
+        .id("grip")
+        .absolute()
+        .right_0()
+        .bottom_0()
+        .size(px(16.))
+        .cursor_nwse_resize()
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::BottomRight))
+        .children([(0., 0.), (1., 0.), (2., 0.), (0., 1.), (1., 1.), (0., 2.)]
+            .map(|(x, y)| dot(x, y)))
+}
+
 impl Render for Main {
-    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let m = self.model.read(cx);
-        let p = palette(m.config.light);
-        let networks = m.config.networks.clone();
-        let unread = !m.unread.is_empty();
-        let hint = m.t(
-            "Crie uma rede ou conecte-se a uma existente.",
-            "Create a network or join an existing one.",
-        );
-        let menus = [
-            (m.t("Sistema", "System"), Menu::System),
-            (m.t("Rede", "Network"), Menu::Network),
-            (m.t("Ajuda", "Help"), Menu::Help),
-        ];
+        let look = m.look().clone();
+        // Só com transparência pedida: compor a janela custa mais.
+        let translucent = look.opacity < 100;
+        if self.translucent != translucent {
+            self.translucent = translucent;
+            window.set_background_appearance(if translucent {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
+        // Caixas de diálogo e menus usam `p`, sempre opacos; a janela usa `w`.
+        let p = palette(&look);
+        let (glass, cards) = (look.opacity as f32 / 100., look.card_opacity as f32 / 100.);
+        let w = Palette {
+            bg: p.bg.opacity(glass),
+            bar: p.bar.opacity(glass),
+            card: p.card.opacity(cards),
+            header: if p.header == p.card {
+                gpui::transparent_black()
+            } else {
+                p.header.opacity(cards)
+            },
+            ..p
+        };
+        let custom = m.live.window.clone();
         let title = div()
             .flex()
+            .min_w_0()
             .items_center()
             .gap(px(6.))
-            .child(svg().path("malha/mesh.svg").size(px(20.)).text_color(p.accent))
-            .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::BOLD)
-                .text_color(p.accent).child("MALHA"))
-            .child(div().text_size(px(16.)).text_color(p.dim).child("VPN"));
-        let radmin = self.model.read(cx).state.radmin.clone();
-        let mut views: Vec<NetView> = networks.iter().map(|n| self.p2p_view(n, cx)).collect();
-        views.extend(radmin.iter().flat_map(|r| &r.networks).map(|n| self.radmin_view(n, cx)));
-        let list: Vec<_> = views.into_iter().enumerate()
-            .map(|(i, n)| self.render_network(i, n, p, cx).into_any_element())
-            .collect();
+            .font_weight(gpui::FontWeight::BOLD)
+            .when(look.show_logo, |d| {
+                d.child(svg().path("malha/shield.svg").size(px(30.)).flex_none()
+                    .text_color(p.logo))
+            })
+            .child(small_caps(&look.title, p.logo, p))
+            .child(small_caps(&look.subtitle, p.dim, p));
         let menu = self.menu.clone().map(|(menu, at)| {
             deferred(anchored().position(at).snap_to_window_with_margin(px(4.))
                 .child(self.render_menu(&menu, p, cx))).with_priority(2)
         });
         let dialog = self.dialog.as_ref().map(|(d, f)| self.render_dialog(d, f, p, cx));
+        // Janela do script, ou a original.
+        let content = match custom {
+            Some(list) => div().flex_1().min_h_0().flex().flex_col()
+                .children(self.draw_all(&list, w, cx)),
+            None => div().flex_1().min_h_0().flex().flex_col()
+                .child(self.render_menubar(w, cx))
+                .child(self.render_status(w, cx))
+                .child(self.render_networks(w, cx)),
+        };
 
         div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
-            .bg(p.bg)
+            .bg(w.bg)
             .text_color(p.text)
-            .text_size(px(12.))
+            .text_size(p.fs(12.))
+            .when(!look.font.is_empty(), |d| d.font_family(look.font.clone()))
             .when(!cfg!(windows), |d| d.border_1().border_color(p.border))
-            .child(titlebar("titlebar", title.into_any_element(), p))
+            .when(!look.image.is_empty(), |d| {
+                d.child(
+                    img(std::path::PathBuf::from(&look.image))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .opacity(look.image_opacity as f32 / 100.),
+                )
+            })
             .child(
-                div()
-                    .h(px(32.))
-                    .flex_none()
-                    .px(px(11.))
-                    .flex()
-                    .items_center()
-                    .children(menus.into_iter().enumerate().map(|(i, (label, menu))| {
-                        div()
-                            .id(("menu", i))
-                            .px(px(4.))
-                            .py(px(1.))
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
-                            .child(label)
-                            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
-                                let at = point(e.position().x - px(12.), px(58.));
-                                this.open_menu(menu.clone(), at, cx)
-                            }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("chats")
-                            .cursor_pointer()
-                            .child(chat_icon(
-                                if unread { rgb(0xf0a030).into() } else { p.icon }, 18.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                chat::open(this.model.clone(), None, cx)
-                            })),
-                    ),
+                // Saída de emergência: funciona seja qual for a janela do script.
+                div().flex_none().w_full()
+                    .on_mouse_down(MouseButton::Right, cx.listener(
+                        |this, e: &MouseDownEvent, _, cx| {
+                            this.open_menu(Menu::System, e.position, cx)
+                        },
+                    ))
+                    .child(titlebar("titlebar", title.into_any_element(), w)),
             )
-            .child(self.render_status(p, cx))
-            .child(
-                div()
-                    .id("networks")
-                    .flex_1()
-                    .min_h_0()
-                    .mt(px(7.))
-                    .px(px(11.))
-                    .overflow_y_scroll()
-                    .when(list.is_empty(), |d| {
-                        d.child(div().mt(px(20.)).text_center().text_color(p.dim).child(hint))
-                    })
-                    .children(list),
-            )
+            .child(bar_shadow())
+            .child(content)
+            .child(grip(p))
             .children(dialog)
             .children(menu)
     }
 }
 
+/// Maiúsculas com a primeira letra maior, como em letreiros.
+fn small_caps(text: &str, color: Hsla, p: Palette) -> impl IntoElement {
+    let mut chars = text.chars();
+    let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+    let rest = chars.as_str().to_uppercase();
+    // Siglas curtas ficam todas do mesmo tamanho.
+    let small = if text.chars().count() <= 3 { 18. } else { 15. };
+    div()
+        .flex()
+        .items_baseline()
+        .text_color(color)
+        .child(div().text_size(p.fs(18.)).child(first))
+        .child(div().text_size(p.fs(small)).child(rest))
+}

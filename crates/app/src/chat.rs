@@ -12,7 +12,7 @@ use malha_core::ipc::ChatTarget;
 
 use crate::{
     model::{Model, tag_of},
-    ui::{palette, titlebar, window_options},
+    ui::{bar_shadow, palette, titlebar, window_options},
 };
 
 #[derive(Default)]
@@ -116,7 +116,7 @@ impl Chat {
 impl Render for Chat {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
-        let p = palette(m.config.light);
+        let p = palette(&m.look());
         let mut targets: Vec<ChatTarget> =
             m.config.networks.iter().map(|n| ChatTarget::Network(tag_of(n))).collect();
         targets.extend(m.state.peers.iter().map(|x| ChatTarget::Peer(x.id.clone())));
@@ -157,9 +157,11 @@ impl Render for Chat {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
-            .text_size(px(12.))
+            .text_size(p.fs(12.))
+            .when(!m.look().font.is_empty(), |d| d.font_family(m.look().font.clone()))
             .when(!cfg!(windows), |d| d.border_1().border_color(p.border))
             .child(titlebar("chatbar", div().child("Chat").into_any_element(), p))
+            .child(bar_shadow())
             .child(
                 div()
                     .flex_1()
@@ -175,7 +177,7 @@ impl Render for Chat {
                                         .py(px(6.))
                                         .cursor_pointer()
                                         .truncate()
-                                        .when(selected, |d| d.bg(p.header))
+                                        .when(selected, |d| d.bg(p.hover))
                                         .when(unread, |d| d.font_weight(gpui::FontWeight::BOLD))
                                         .hover(|s| s.bg(p.hover))
                                         .child(if unread { format!("● {label}") } else { label })
@@ -200,8 +202,8 @@ impl Render for Chat {
                                         div().flex().flex_none().when(mine, |d| d.justify_end())
                                             .child(
                                                 div().max_w(px(280.)).px(px(9.)).py(px(5.))
-                                                    .rounded(px(7.))
-                                                    .bg(if mine { p.header } else { p.card })
+                                                    .rounded(p.radius)
+                                                    .bg(if mine { p.hover } else { p.card })
                                                     .when(!mine, |d| {
                                                         d.child(div().text_color(p.accent)
                                                             .child(name))

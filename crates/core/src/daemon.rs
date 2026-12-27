@@ -28,8 +28,49 @@ pub fn init_log() {
 
 pub fn main(port: u16, token: &Path) -> Result<()> {
     init_log();
-    let token = std::fs::read(token).context("token de IPC")?;
-    tokio::runtime::Runtime::new()?.block_on(run(port, token))
+    let secret = std::fs::read(token).context("token de IPC")?;
+    #[cfg(target_os = "linux")]
+    drop_privileges(token).context("não foi possível largar o root")?;
+    tokio::runtime::Runtime::new()?.block_on(run(port, secret))
+}
+
+/// Troca o root pelo usuário dono do token, guardando só a permissão de mexer em
+/// interfaces de rede. Uma falha no motor, que lê dados da internet, não vira
+/// controle da máquina. Precisa rodar antes de existir qualquer outra thread.
+#[cfg(target_os = "linux")]
+fn drop_privileges(token: &Path) -> Result<()> {
+    use std::{io::Error, os::unix::fs::MetadataExt};
+    const CAP_NET_ADMIN: u32 = 12;
+    const VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct Header { version: u32, pid: i32 }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Caps { effective: u32, permitted: u32, inheritable: u32 }
+
+    let owner = std::fs::metadata(token)?;
+    let (uid, gid) = (owner.uid(), owner.gid());
+    // SAFETY: chamadas sem ponteiros, ou com ponteiros a valores vivos na pilha.
+    unsafe {
+        if libc::geteuid() != 0 || uid == 0 {
+            return Ok(());
+        }
+        let ok = |r: libc::c_long| if r == 0 { Ok(()) } else { Err(Error::last_os_error()) };
+        ok(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) as _)?;
+        ok(libc::setgroups(0, std::ptr::null()) as _)?;
+        ok(libc::setresgid(gid, gid, gid) as _)?;
+        ok(libc::setresuid(uid, uid, uid) as _)?;
+        let bit = 1 << CAP_NET_ADMIN;
+        let caps = [Caps { effective: bit, permitted: bit, inheritable: 0 }, Caps::default()];
+        let header = Header { version: VERSION_3, pid: 0 };
+        ok(libc::syscall(libc::SYS_capset, &header, caps.as_ptr()))?;
+        ok(libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) as _)?;
+        ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _)?;
+        // Outros programas do usuário não podem ler nem controlar este processo.
+        ok(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) as _)?;
+        anyhow::ensure!(libc::setresuid(0, 0, 0) != 0, "o root continuou acessível");
+    }
+    Ok(())
 }
 
 struct Daemon {
@@ -133,6 +174,7 @@ impl Daemon {
                     self.apply_firewall(on).await;
                 }
             }
+            ToEngine::Shield(on) => crate::shield::set(on),
             ToEngine::Radmin { enabled, relay, identity } => {
                 self.radmin_relay = relay;
                 if let Some(r) = &self.radmin {
